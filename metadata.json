@@ -1,0 +1,6 @@
+{
+  "name": "Telefam",
+  "description": "Connect, learn, and grow with the Telefam developer community.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
