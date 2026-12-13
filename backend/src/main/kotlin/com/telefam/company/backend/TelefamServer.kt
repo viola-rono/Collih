@@ -4,6 +4,7 @@ import com.telefam.company.backend.config.BackendConfig
 import com.telefam.company.backend.db.DatabaseFactory
 import com.telefam.company.backend.models.ApiErrorResponse
 import com.telefam.company.backend.routes.registerAuthRoutes
+import com.telefam.company.backend.routes.registerContactsRoutes
 import com.telefam.company.backend.routes.registerProfileRoutes
 import com.telefam.company.backend.security.AttestationVerifier
 import com.telefam.company.backend.security.InMemorySecurityStore
