@@ -833,6 +833,120 @@ object TelefamIcons {
         }
     }
 
+    val SlidersHorizontal: ImageVector by lazy {
+        lucideIcon("SlidersHorizontal") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(21f, 4f)
+                horizontalLineTo(14f)
+                moveTo(10f, 4f)
+                horizontalLineTo(3f)
+                moveTo(21f, 12f)
+                horizontalLineTo(12f)
+                moveTo(8f, 12f)
+                horizontalLineTo(3f)
+                moveTo(21f, 20f)
+                horizontalLineTo(16f)
+                moveTo(12f, 20f)
+                horizontalLineTo(3f)
+                moveTo(14f, 2f)
+                verticalLineTo(6f)
+                moveTo(8f, 10f)
+                verticalLineTo(14f)
+                moveTo(16f, 18f)
+                verticalLineTo(22f)
+            }
+        }
+    }
+
+    val UserPlus: ImageVector by lazy {
+        lucideIcon("UserPlus") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(16f, 21f)
+                verticalLineToRelative(-2f)
+                arcToRelative(4f, 4f, 0f, false, false, -4f, -4f)
+                horizontalLineTo(6f)
+                arcToRelative(4f, 4f, 0f, false, false, -4f, 4f)
+                verticalLineToRelative(2f)
+                moveTo(9f, 3f)
+                arcToRelative(4f, 4f, 0f, true, false, 0f, 8f)
+                arcToRelative(4f, 4f, 0f, true, false, 0f, -8f)
+                close()
+                moveTo(19f, 8f)
+                verticalLineToRelative(6f)
+                moveTo(22f, 11f)
+                horizontalLineToRelative(-6f)
+            }
+        }
+    }
+
+    val UserCheck: ImageVector by lazy {
+        lucideIcon("UserCheck") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(16f, 21f)
+                verticalLineToRelative(-2f)
+                arcToRelative(4f, 4f, 0f, false, false, -4f, -4f)
+                horizontalLineTo(6f)
+                arcToRelative(4f, 4f, 0f, false, false, -4f, 4f)
+                verticalLineToRelative(2f)
+                moveTo(9f, 3f)
+                arcToRelative(4f, 4f, 0f, true, false, 0f, 8f)
+                arcToRelative(4f, 4f, 0f, true, false, 0f, -8f)
+                close()
+                moveTo(16f, 11f)
+                lineToRelative(2f, 2f)
+                lineToRelative(4f, -4f)
+            }
+        }
+    }
+
+    val Star: ImageVector by lazy {
+        lucideIcon("Star") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(11.525f, 2.295f)
+                arcToRelative(0.53f, 0.53f, 0f, false, true, 0.95f, 0f)
+                lineToRelative(2.31f, 4.679f)
+                arcToRelative(2.123f, 2.123f, 0f, false, false, 1.595f, 1.16f)
+                lineToRelative(5.166f, 0.756f)
+                arcToRelative(0.53f, 0.53f, 0f, false, true, 0.294f, 0.904f)
+                lineToRelative(-3.736f, 3.638f)
+                arcToRelative(2.123f, 2.123f, 0f, false, false, -0.611f, 1.878f)
+                lineToRelative(0.882f, 5.14f)
+                arcToRelative(0.53f, 0.53f, 0f, false, true, -0.771f, 0.56f)
+                lineToRelative(-4.618f, -2.428f)
+                arcToRelative(2.122f, 2.122f, 0f, false, false, -1.973f, 0f)
+                lineToRelative(-4.618f, 2.428f)
+                arcToRelative(0.53f, 0.53f, 0f, false, true, -0.77f, -0.56f)
+                lineToRelative(0.881f, -5.139f)
+                arcToRelative(2.122f, 2.122f, 0f, false, false, -0.611f, -1.879f)
+                lineTo(2.16f, 9.795f)
+                arcToRelative(0.53f, 0.53f, 0f, false, true, 0.294f, -0.906f)
+                lineToRelative(5.165f, -0.755f)
+                arcToRelative(2.122f, 2.122f, 0f, false, false, 1.597f, -1.16f)
+                close()
+            }
+        }
+    }
+
     private inline fun lucideIcon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector =
         ImageVector.Builder(
             name = name,

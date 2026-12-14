@@ -41,6 +41,32 @@ data class GoogleSignInRequest(
 )
 
 @Serializable
+data class FirebaseAuthExchangeRequest(
+    val firebaseIdToken: String,
+    val suggestedCountryIso: String? = null
+)
+
+@Serializable
+data class FirebasePhonePreflightRequest(
+    val countryIso: String,
+    val dialCode: String,
+    val phoneNumber: String
+)
+
+@Serializable
+data class FirebasePhonePreflightResponse(
+    val ok: Boolean = true,
+    val formattedPhone: String,
+    val resendCooldownSeconds: Long = 30L
+)
+
+@Serializable
+data class FirebasePhoneLinkRequest(
+    val firebaseIdToken: String,
+    val countryIso: String? = null
+)
+
+@Serializable
 data class RefreshTokenRequest(
     val refreshToken: String
 )

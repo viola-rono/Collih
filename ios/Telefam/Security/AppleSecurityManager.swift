@@ -56,6 +56,89 @@ struct TelefamPendingUploadItem: Codable, Identifiable {
     let createdAtEpochMillis: Int64
 }
 
+enum TelefamContactRelationshipState: String, Codable, CaseIterable {
+    case none = "NONE"
+    case followBack = "FOLLOW_BACK"
+    case following = "FOLLOWING"
+    case friends = "FRIENDS"
+}
+
+enum TelefamContactTabFilter: String, Codable, CaseIterable {
+    case all = "ALL"
+    case followers = "FOLLOWERS"
+    case following = "FOLLOWING"
+}
+
+enum TelefamContactSortOption: String, Codable, CaseIterable {
+    case defaultOrder = "DEFAULT"
+    case mutuals = "MUTUALS"
+    case country = "COUNTRY"
+    case newest = "NEWEST"
+
+    var label: String {
+        switch self {
+        case .defaultOrder: return "Default"
+        case .mutuals: return "Mutuals"
+        case .country: return "Nearby Country"
+        case .newest: return "Newest"
+        }
+    }
+}
+
+struct TelefamCountryDirectoryOption: Codable, Identifiable, Hashable {
+    let iso: String
+    let name: String
+    var id: String { iso }
+}
+
+struct TelefamContactDirectoryItem: Codable, Identifiable, Equatable {
+    let id: String
+    let displayName: String
+    let handle: String
+    let avatarUrl: String?
+    let countryIso: String
+    let countryName: String
+    var relationship: TelefamContactRelationshipState
+    var mutualCount: Int
+    let suggestionScore: Int
+    var updatedAtEpochMillis: Int64
+}
+
+struct TelefamContactsPageResponse: Codable {
+    let ok: Bool
+    let items: [TelefamContactDirectoryItem]
+    let page: Int
+    let pageSize: Int
+    let hasMore: Bool
+    let nextPage: Int?
+    let syncedAtEpochMillis: Int64
+    let availableCountries: [TelefamCountryDirectoryOption]
+}
+
+struct TelefamFollowMutationResponse: Codable {
+    let ok: Bool
+    let targetUserId: String
+    let relationship: TelefamContactRelationshipState
+    let mutualCount: Int
+    let serverTimeEpochMillis: Int64
+}
+
+struct TelefamContactsCachePayload: Codable {
+    let ownerUserId: String
+    var items: [TelefamContactDirectoryItem]
+    var availableCountries: [TelefamCountryDirectoryOption]
+    var lastSyncedEpochMillis: Int64
+}
+
+struct TelefamPendingFollowAction: Codable, Identifiable {
+    let targetUserId: String
+    let actionType: String // "FOLLOW" | "UNFOLLOW"
+    let previousRelationship: TelefamContactRelationshipState
+    let optimisticRelationship: TelefamContactRelationshipState
+    let createdAtEpochMillis: Int64
+    var id: String { targetUserId }
+}
+
 struct TelefamNormalizedCropRect {
     let left: CGFloat
     let top: CGFloat
@@ -231,6 +314,8 @@ final class AppleSecurityManager: NSObject, URLSessionDelegate {
     private let service = "com.telefam.company.app.vault"
     private let sessionAccount = "telefam_session_v1"
     private let queueAccount = "telefam_upload_queue_v1"
+    private let contactsCacheAccount = "telefam_contacts_cache_v1"
+    private let pendingFollowsAccount = "telefam_pending_follows_v1"
     private let enclaveTag = "com.telefam.company.app.secure_enclave_identity".data(using: .utf8)!
 
     // SPKI SHA-256 certificate pins for production TLS pinning
@@ -328,6 +413,8 @@ final class AppleSecurityManager: NSObject, URLSessionDelegate {
     func clearSession() {
         deleteKeychainBlob(account: sessionAccount)
         deleteKeychainBlob(account: queueAccount)
+        deleteKeychainBlob(account: contactsCacheAccount)
+        deleteKeychainBlob(account: pendingFollowsAccount)
     }
 
     func loadPendingUploads() -> [TelefamPendingUploadItem] {
@@ -338,6 +425,31 @@ final class AppleSecurityManager: NSObject, URLSessionDelegate {
     func savePendingUploads(_ items: [TelefamPendingUploadItem]) {
         guard let encoded = try? JSONEncoder().encode(items) else { return }
         saveKeychainBlob(encoded, account: queueAccount)
+    }
+
+    func loadContactsCache(for ownerUserId: String) -> TelefamContactsCachePayload? {
+        guard let data = loadKeychainBlob(account: contactsCacheAccount),
+              let decoded = try? JSONDecoder().decode(TelefamContactsCachePayload.self, from: data),
+              decoded.ownerUserId == ownerUserId else {
+            return nil
+        }
+        return decoded
+    }
+
+    func saveContactsCache(_ cache: TelefamContactsCachePayload) {
+        guard let encoded = try? JSONEncoder().encode(cache) else { return }
+        saveKeychainBlob(encoded, account: contactsCacheAccount)
+    }
+
+    func loadPendingFollowActions() -> [TelefamPendingFollowAction] {
+        guard let data = loadKeychainBlob(account: pendingFollowsAccount) else { return [] }
+        return ((try? JSONDecoder().decode([TelefamPendingFollowAction].self, from: data)) ?? [])
+            .sorted { $0.createdAtEpochMillis < $1.createdAtEpochMillis }
+    }
+
+    func savePendingFollowActions(_ actions: [TelefamPendingFollowAction]) {
+        guard let encoded = try? JSONEncoder().encode(actions) else { return }
+        saveKeychainBlob(encoded, account: pendingFollowsAccount)
     }
 
     private func saveKeychainBlob(_ data: Data, account: String) {

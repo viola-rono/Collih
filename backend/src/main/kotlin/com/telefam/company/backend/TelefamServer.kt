@@ -12,7 +12,9 @@ import com.telefam.company.backend.security.ProductionAttestationVerifier
 import com.telefam.company.backend.security.RedisSecurityStore
 import com.telefam.company.backend.security.RequestSignatureVerifier
 import com.telefam.company.backend.security.SecurityStore
+import com.telefam.company.backend.services.FirebaseIdTokenVerifier
 import com.telefam.company.backend.services.GoogleIdTokenVerifier
+import com.telefam.company.backend.services.GoogleSecureTokenFirebaseVerifier
 import com.telefam.company.backend.services.JwksGoogleIdTokenVerifier
 import com.telefam.company.backend.services.SmsDeliveryService
 import com.telefam.company.backend.services.TokenService
@@ -46,6 +48,7 @@ fun Application.telefamModule(
     securityStoreOverride: SecurityStore? = null,
     smsServiceOverride: SmsDeliveryService? = null,
     googleVerifierOverride: GoogleIdTokenVerifier? = null,
+    firebaseVerifierOverride: FirebaseIdTokenVerifier? = null,
     attestationVerifierOverride: AttestationVerifier? = null
 ) {
     val logger = LoggerFactory.getLogger("TelefamServer")
@@ -62,6 +65,7 @@ fun Application.telefamModule(
     val attestationVerifier = attestationVerifierOverride ?: ProductionAttestationVerifier(config, httpClient)
     val smsService = smsServiceOverride ?: TwilioSmsService(config, httpClient)
     val googleVerifier = googleVerifierOverride ?: JwksGoogleIdTokenVerifier(config)
+    val firebaseVerifier = firebaseVerifierOverride ?: GoogleSecureTokenFirebaseVerifier(config, httpClient)
     val tokenService = TokenService(config, securityStore)
     val mediaSanitizer = MediaSanitizer(config.mediaStorageDir)
 
@@ -126,6 +130,7 @@ fun Application.telefamModule(
             attestationVerifier = attestationVerifier,
             smsService = smsService,
             googleVerifier = googleVerifier,
+            firebaseVerifier = firebaseVerifier,
             tokenService = tokenService
         )
         registerProfileRoutes(

@@ -7,6 +7,10 @@ import com.telefam.company.backend.models.ContactRelationshipState
 import com.telefam.company.backend.models.ContactsPageResponse
 import com.telefam.company.backend.models.DeviceKeyBootstrapRequest
 import com.telefam.company.backend.models.DeviceKeyBootstrapResponse
+import com.telefam.company.backend.models.FirebaseAuthExchangeRequest
+import com.telefam.company.backend.models.FirebasePhoneLinkRequest
+import com.telefam.company.backend.models.FirebasePhonePreflightRequest
+import com.telefam.company.backend.models.FirebasePhonePreflightResponse
 import com.telefam.company.backend.models.GoogleSignInRequest
 import com.telefam.company.backend.models.HomeOverviewResponse
 import com.telefam.company.backend.models.MediaUploadResponse
@@ -19,9 +23,11 @@ import com.telefam.company.backend.security.AttestationOutcome
 import com.telefam.company.backend.security.AttestationVerifier
 import com.telefam.company.backend.security.InMemorySecurityStore
 import com.telefam.company.backend.security.RequestSignatureVerifier
+import com.telefam.company.backend.services.FirebaseIdTokenVerifier
 import com.telefam.company.backend.services.GoogleIdTokenVerifier
 import com.telefam.company.backend.services.SmsDeliveryService
 import com.telefam.company.backend.services.SmsDispatchResult
+import com.telefam.company.backend.services.VerifiedFirebaseIdentity
 import com.telefam.company.backend.services.VerifiedGoogleIdentity
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
@@ -913,5 +919,235 @@ class TelefamSecurityTest {
         val limitedHr = signedPost(verifier, "device-contact-carol-03", "/api/v1/contacts/${bob.user.id}/follow", "", bearerToken = carol.accessToken)
         assertEquals(HttpStatusCode.TooManyRequests, limitedHr.status)
         assertTrue(limitedHr.bodyAsText().contains("Error has occurred, try again later"))
+    }
+
+    @Test
+    fun `firebase preflight rate limits and firebase auth auto-links legacy phone and google users`() = testApplication {
+        var nowMillis = 1_750_000_000_000L
+        val config = BackendConfig.forTesting()
+        val store = InMemorySecurityStore(clockMillis = { nowMillis })
+        val sms = CapturingSmsService()
+        val verifier = RequestSignatureVerifier(config, store)
+
+        val tokenMap = mapOf(
+            "fb-phone-new" to VerifiedFirebaseIdentity(
+                uid = "fb-uid-phone-new",
+                signInProvider = "phone",
+                phoneNumber = "+254712345701"
+            ),
+            "fb-google-new" to VerifiedFirebaseIdentity(
+                uid = "fb-uid-google-new",
+                signInProvider = "google.com",
+                googleSubject = "google-sub-fb-new",
+                email = "newgoogle@telefam.company",
+                emailVerified = true,
+                displayName = "Alex Kim"
+            ),
+            "fb-phone-legacy" to VerifiedFirebaseIdentity(
+                uid = "fb-uid-legacy-phone",
+                signInProvider = "phone",
+                phoneNumber = "+254712345700"
+            ),
+            "fb-phone-other-uid" to VerifiedFirebaseIdentity(
+                uid = "fb-uid-attacker-phone",
+                signInProvider = "phone",
+                phoneNumber = "+254712345700"
+            ),
+            "fb-google-legacy" to VerifiedFirebaseIdentity(
+                uid = "fb-uid-legacy-google",
+                signInProvider = "google.com",
+                googleSubject = "google-sub-12345",
+                email = "dev@telefam.company",
+                emailVerified = true,
+                displayName = "Telefam Dev"
+            ),
+            "fb-anon-blocked" to VerifiedFirebaseIdentity(
+                uid = "fb-uid-anon",
+                signInProvider = "anonymous"
+            ),
+            "fb-google-link-phone" to VerifiedFirebaseIdentity(
+                uid = "fb-uid-google-new",
+                signInProvider = "phone",
+                phoneNumber = "+254712345702",
+                googleSubject = "google-sub-fb-new",
+                email = "newgoogle@telefam.company",
+                emailVerified = true
+            ),
+            "fb-google-link-taken-phone" to VerifiedFirebaseIdentity(
+                uid = "fb-uid-google-new",
+                signInProvider = "phone",
+                phoneNumber = "+254712345700"
+            )
+        )
+        val fakeFirebaseVerifier = object : FirebaseIdTokenVerifier {
+            override suspend fun verify(idToken: String): VerifiedFirebaseIdentity? = tokenMap[idToken]
+        }
+
+        application {
+            telefamModule(
+                config = config,
+                securityStoreOverride = store,
+                smsServiceOverride = sms,
+                googleVerifierOverride = FakeGoogleVerifier("valid-google-id-token"),
+                firebaseVerifierOverride = fakeFirebaseVerifier,
+                attestationVerifierOverride = strictTestAttestation
+            )
+        }
+
+        val dev = "device-hardware-fb-0001"
+
+        // 1. Firebase OTP preflight normalizes phone and strictly enforces 2/hr bucket limit
+        val pre1 = signedPost(
+            verifier,
+            dev,
+            "/api/v1/auth/firebase/otp/preflight",
+            json.encodeToString(FirebasePhonePreflightRequest("KE", "+254", "0712345701"))
+        )
+        assertEquals(HttpStatusCode.OK, pre1.status)
+        val pre1Body = json.decodeFromString<FirebasePhonePreflightResponse>(pre1.bodyAsText())
+        assertEquals("+254712345701", pre1Body.formattedPhone)
+        assertEquals(30L, pre1Body.resendCooldownSeconds)
+
+        val pre2 = signedPost(
+            verifier,
+            dev,
+            "/api/v1/auth/firebase/otp/preflight",
+            json.encodeToString(FirebasePhonePreflightRequest("KE", "+254", "712345701"))
+        )
+        assertEquals(HttpStatusCode.OK, pre2.status)
+
+        val pre3 = signedPost(
+            verifier,
+            dev,
+            "/api/v1/auth/firebase/otp/preflight",
+            json.encodeToString(FirebasePhonePreflightRequest("KE", "+254", "712345701"))
+        )
+        assertEquals(HttpStatusCode.TooManyRequests, pre3.status)
+
+        // 2. Forged/invalid Firebase token is rejected with 401
+        val invalidFb = signedPost(
+            verifier,
+            dev,
+            "/api/v1/auth/firebase",
+            json.encodeToString(FirebaseAuthExchangeRequest("forged-firebase-jwt", "KE"))
+        )
+        assertEquals(HttpStatusCode.Unauthorized, invalidFb.status)
+
+        // 3. Unsupported Firebase provider (anonymous) is strictly forbidden with 403
+        val anonBlocked = signedPost(
+            verifier,
+            dev,
+            "/api/v1/auth/firebase",
+            json.encodeToString(FirebaseAuthExchangeRequest("fb-anon-blocked", "KE"))
+        )
+        assertEquals(HttpStatusCode.Forbidden, anonBlocked.status)
+
+        // 4. New Firebase Phone user receives Telefam User + teleXXXXXX handle + verified phone
+        val newPhoneSession = json.decodeFromString<AuthSessionResponse>(
+            signedPost(
+                verifier,
+                dev,
+                "/api/v1/auth/firebase",
+                json.encodeToString(FirebaseAuthExchangeRequest("fb-phone-new", "KE"))
+            ).also { assertEquals(HttpStatusCode.OK, it.status) }.bodyAsText()
+        )
+        assertEquals("Telefam User", newPhoneSession.user.displayName)
+        assertTrue(newPhoneSession.user.handle.matches(Regex("^tele\\d{6}$")))
+        assertEquals("PHONE", newPhoneSession.user.authProvider)
+        assertTrue(newPhoneSession.user.phoneVerified)
+
+        // 5. Legacy Phone user created via /otp/verify auto-links seamlessly when signing in with Firebase Phone
+        nowMillis += 3_601_000L
+        val devLegacy = "device-hardware-legacy-1"
+        assertEquals(
+            HttpStatusCode.OK,
+            signedPost(verifier, devLegacy, "/api/v1/auth/otp/send", json.encodeToString(SendOtpRequest("KE", "+254", "712345700"))).status
+        )
+        val legacyOtp = sms.sentCodes.last().second
+        val legacyPhoneSession = json.decodeFromString<AuthSessionResponse>(
+            signedPost(verifier, devLegacy, "/api/v1/auth/otp/verify", json.encodeToString(VerifyOtpRequest("KE", "+254", "712345700", legacyOtp))).bodyAsText()
+        )
+        val migratedPhoneSession = json.decodeFromString<AuthSessionResponse>(
+            signedPost(
+                verifier,
+                devLegacy,
+                "/api/v1/auth/firebase",
+                json.encodeToString(FirebaseAuthExchangeRequest("fb-phone-legacy", "KE"))
+            ).also { assertEquals(HttpStatusCode.OK, it.status) }.bodyAsText()
+        )
+        assertEquals(legacyPhoneSession.user.id, migratedPhoneSession.user.id)
+        assertEquals(legacyPhoneSession.user.handle, migratedPhoneSession.user.handle)
+
+        // Different Firebase UID attempting to claim that same phone is rejected with 409 Conflict
+        val phoneConflict = signedPost(
+            verifier,
+            devLegacy,
+            "/api/v1/auth/firebase",
+            json.encodeToString(FirebaseAuthExchangeRequest("fb-phone-other-uid", "KE"))
+        )
+        assertEquals(HttpStatusCode.Conflict, phoneConflict.status)
+
+        // 6. Legacy Google user auto-links seamlessly via googleSub when signing in with Firebase Google
+        val legacyGoogleSession = json.decodeFromString<AuthSessionResponse>(
+            signedPost(verifier, devLegacy, "/api/v1/auth/google", json.encodeToString(GoogleSignInRequest("valid-google-id-token", "n1", "KE"))).bodyAsText()
+        )
+        val migratedGoogleSession = json.decodeFromString<AuthSessionResponse>(
+            signedPost(
+                verifier,
+                devLegacy,
+                "/api/v1/auth/firebase",
+                json.encodeToString(FirebaseAuthExchangeRequest("fb-google-legacy", "KE"))
+            ).also { assertEquals(HttpStatusCode.OK, it.status) }.bodyAsText()
+        )
+        assertEquals(legacyGoogleSession.user.id, migratedGoogleSession.user.id)
+        assertEquals(legacyGoogleSession.user.handle, migratedGoogleSession.user.handle)
+
+        // 7. New Firebase Google user -> triggers 428 phone challenge -> resolves via /api/v1/auth/firebase/link-phone
+        val fbGoogleSession = json.decodeFromString<AuthSessionResponse>(
+            signedPost(
+                verifier,
+                dev,
+                "/api/v1/auth/firebase",
+                json.encodeToString(FirebaseAuthExchangeRequest("fb-google-new", "US"))
+            ).also { assertEquals(HttpStatusCode.OK, it.status) }.bodyAsText()
+        )
+        assertTrue(fbGoogleSession.user.displayName.startsWith("Google "))
+        assertTrue(fbGoogleSession.user.handle.startsWith("google_"))
+        assertEquals("US", fbGoogleSession.user.countryIso)
+        assertFalse(fbGoogleSession.user.phoneVerified)
+
+        val gatedEdit = signedPatch(
+            verifier,
+            dev,
+            "/api/v1/me/profile",
+            json.encodeToString(UpdateProfileRequest("Alex Kim", fbGoogleSession.user.handle, "Builder", "1997-03-04", "MALE", "US")),
+            bearerToken = fbGoogleSession.accessToken,
+            riskSignal = 1
+        )
+        assertEquals(HttpStatusCode(428, "Precondition Required"), gatedEdit.status)
+
+        // Linking a phone already owned by legacyPhoneSession returns 409 Conflict
+        val duplicatePhoneLink = signedPost(
+            verifier,
+            dev,
+            "/api/v1/auth/firebase/link-phone",
+            json.encodeToString(FirebasePhoneLinkRequest("fb-google-link-taken-phone", "KE")),
+            bearerToken = fbGoogleSession.accessToken
+        )
+        assertEquals(HttpStatusCode.Conflict, duplicatePhoneLink.status)
+
+        // Linking a clean phone via Firebase ID token succeeds and clears requiresPhoneVerification
+        val okLink = signedPost(
+            verifier,
+            dev,
+            "/api/v1/auth/firebase/link-phone",
+            json.encodeToString(FirebasePhoneLinkRequest("fb-google-link-phone", "KE")),
+            bearerToken = fbGoogleSession.accessToken
+        )
+        assertEquals(HttpStatusCode.OK, okLink.status)
+        val linkedProfile = json.decodeFromString<UserProfileDto>(okLink.bodyAsText())
+        assertTrue(linkedProfile.phoneVerified)
+        assertFalse(linkedProfile.requiresPhoneVerification)
+        assertEquals("KE", linkedProfile.countryIso)
     }
 }

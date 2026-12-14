@@ -120,6 +120,21 @@ class TelefamNetworkClient(
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
+    suspend fun preflightFirebasePhoneOtp(
+        request: FirebasePhonePreflightPayload
+    ): NetworkResult<FirebasePhonePreflightResult> =
+        executeSignedJson("POST", "/api/v1/auth/firebase/otp/preflight", json.encodeToString(request), authenticated = false)
+
+    suspend fun authenticateWithFirebase(
+        request: FirebaseAuthExchangePayload
+    ): NetworkResult<AuthSessionPayload> =
+        executeSignedJson("POST", "/api/v1/auth/firebase", json.encodeToString(request), authenticated = false)
+
+    suspend fun linkPhoneViaFirebase(
+        request: FirebasePhoneLinkPayload
+    ): NetworkResult<CachedUserProfile> =
+        executeSignedJson("POST", "/api/v1/auth/firebase/link-phone", json.encodeToString(request), authenticated = true)
+
     suspend fun sendOtp(request: SendOtpPayload): NetworkResult<SendOtpResult> =
         executeSignedJson("POST", "/api/v1/auth/otp/send", json.encodeToString(request), authenticated = false)
 

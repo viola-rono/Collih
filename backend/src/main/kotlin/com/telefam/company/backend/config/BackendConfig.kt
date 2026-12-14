@@ -17,6 +17,7 @@ data class BackendConfig(
     val twilioAuthToken: String,
     val twilioFromNumber: String,
     val googleClientIds: Set<String>,
+    val firebaseProjectId: String,
     val playIntegrityPackageName: String,
     val playIntegrityEnforce: Boolean,
     val googleCloudAccessToken: String,
@@ -52,6 +53,9 @@ data class BackendConfig(
                 ?.toSet()
                 ?: emptySet()
 
+            val firebaseProjectId = env["FIREBASE_PROJECT_ID"]?.trim().orEmpty()
+                .ifEmpty { if (isProd) "" else "gen-lang-client-0207851542" }
+
             return BackendConfig(
                 port = env["PORT"]?.toIntOrNull() ?: 8080,
                 environment = environment,
@@ -67,6 +71,7 @@ data class BackendConfig(
                 twilioAuthToken = env["TWILIO_AUTH_TOKEN"]?.trim().orEmpty(),
                 twilioFromNumber = env["TWILIO_FROM_NUMBER"]?.trim().orEmpty(),
                 googleClientIds = clientIds,
+                firebaseProjectId = firebaseProjectId,
                 playIntegrityPackageName = env["PLAY_INTEGRITY_PACKAGE_NAME"]?.trim().orEmpty()
                     .ifEmpty { "com.telefam.company.app" },
                 playIntegrityEnforce = env["PLAY_INTEGRITY_ENFORCE"]?.toBooleanStrictOrNull() ?: isProd,
@@ -82,7 +87,8 @@ data class BackendConfig(
         fun forTesting(
             jwtSecret: String = "test-jwt-signing-secret-32-bytes-minimum-length",
             otpPepper: String = "test-otp-pepper-secret-32-bytes-minimum-length",
-            hmacKey: String = "test-hmac-request-key-32-bytes-minimum-length"
+            hmacKey: String = "test-hmac-request-key-32-bytes-minimum-length",
+            firebaseProjectId: String = "telefam-test-project"
         ): BackendConfig = BackendConfig(
             port = 8080,
             environment = "test",
@@ -97,6 +103,7 @@ data class BackendConfig(
             twilioAuthToken = "test_token",
             twilioFromNumber = "+15550000000",
             googleClientIds = setOf("test-client-id.apps.googleusercontent.com"),
+            firebaseProjectId = firebaseProjectId,
             playIntegrityPackageName = "com.telefam.company.app",
             playIntegrityEnforce = true,
             googleCloudAccessToken = "",

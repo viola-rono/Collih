@@ -122,11 +122,12 @@ dependencies {
   implementation(libs.androidx.credentials)
   implementation(libs.androidx.credentials.play.services)
   implementation(libs.googleid)
+  implementation(platform(libs.firebase.bom))
+  implementation(libs.firebase.auth)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.kotlinx.serialization.json)
   // Unused dependencies commented out for minimal APK size and fast cold startup:
-  // implementation(platform(libs.firebase.bom))
   // implementation(libs.firebase.ai)
   // implementation(libs.androidx.room.ktx)
   // implementation(libs.androidx.room.runtime)

@@ -10,6 +10,9 @@ let package = Package(
     products: [
         .library(name: "TelefamApp", targets: ["TelefamApp"])
     ],
+    dependencies: [
+        .package(url: "https://github.com/firebase/firebase-ios-sdk.git", from: "11.0.0")
+    ],
     targets: [
         .target(
             name: "TelefamCoreC",
@@ -24,7 +27,10 @@ let package = Package(
         ),
         .target(
             name: "TelefamApp",
-            dependencies: ["TelefamCoreC"],
+            dependencies: [
+                "TelefamCoreC",
+                .product(name: "FirebaseAuth", package: "firebase-ios-sdk")
+            ],
             path: "Telefam"
         )
     ]

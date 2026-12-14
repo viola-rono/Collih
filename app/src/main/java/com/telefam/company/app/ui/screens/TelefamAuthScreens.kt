@@ -1,7 +1,5 @@
 package com.telefam.company.app.ui.screens
 
-import android.content.Context
-import android.content.ContextWrapper
 import android.util.Base64
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
@@ -68,14 +66,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.credentials.CredentialManager
-import androidx.credentials.CustomCredential
-import androidx.credentials.GetCredentialRequest
-import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
-import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.telefam.company.android.network.CountryOption
-import com.telefam.company.app.BuildConfig
 import com.telefam.company.app.R
+import com.telefam.company.app.auth.FirebaseAuthCoordinator
+import com.telefam.company.app.auth.GoogleFirebaseSignInOutcome
 import com.telefam.company.app.ui.components.TelefamAuthBackdrop
 import com.telefam.company.app.ui.components.TelefamBrandHeader
 import com.telefam.company.app.ui.icons.GoogleGEmblem
@@ -99,13 +93,16 @@ fun TelefamPhoneAuthScreen(
     onGoogleSignInStarted: () -> Unit,
     onGoogleTokenReceived: (idToken: String, nonce: String) -> Unit,
     onGoogleSignInFailed: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onGoogleSignInCancelled: () -> Unit = {},
+    onGoogleSignInNoInternet: () -> Unit = onGoogleSignInFailed
 ) {
     val tokens = LocalTelefamTokens.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     var showCountrySheet by remember { mutableStateOf(false) }
+    val firebaseCoordinator = remember(context) { FirebaseAuthCoordinator(context.applicationContext) }
 
     TelefamAuthBackdrop(showFlightTrail = true, modifier = modifier) {
         Box(
@@ -418,34 +415,15 @@ fun TelefamPhoneAuthScreen(
                                 onGoogleSignInStarted()
                                 scope.launch {
                                     val nonce = generateSecureRandomNonce()
-                                    val webClientId = BuildConfig.GOOGLE_WEB_CLIENT_ID
-                                    if (webClientId.isBlank()) {
-                                        onGoogleSignInFailed()
-                                        return@launch
-                                    }
-                                    runCatching {
-                                        val credentialManager = CredentialManager.create(context)
-                                        val googleOption = GetSignInWithGoogleOption.Builder(webClientId)
-                                            .setNonce(nonce)
-                                            .build()
-                                        val request = GetCredentialRequest.Builder()
-                                            .addCredentialOption(googleOption)
-                                            .build()
-                                        val result = credentialManager.getCredential(
-                                            request = request,
-                                            context = ContextWrapper(context)
-                                        )
-                                        val credential = result.credential
-                                        if (credential is CustomCredential &&
-                                            credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
-                                        ) {
-                                            val parsed = GoogleIdTokenCredential.createFrom(credential.data)
-                                            onGoogleTokenReceived(parsed.idToken, nonce)
-                                        } else {
+                                    when (val outcome = firebaseCoordinator.signInWithGoogle(context, nonce)) {
+                                        is GoogleFirebaseSignInOutcome.Success ->
+                                            onGoogleTokenReceived(outcome.firebaseIdToken, nonce)
+                                        GoogleFirebaseSignInOutcome.Cancelled ->
+                                            onGoogleSignInCancelled()
+                                        GoogleFirebaseSignInOutcome.NoInternet ->
+                                            onGoogleSignInNoInternet()
+                                        GoogleFirebaseSignInOutcome.Failed ->
                                             onGoogleSignInFailed()
-                                        }
-                                    }.onFailure {
-                                        onGoogleSignInFailed()
                                     }
                                 }
                             },

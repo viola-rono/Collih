@@ -91,6 +91,7 @@ fun TelefamHomeScreen(
     onDeleteBackgroundSlot: (Int) -> Unit = {},
     onRetryUploads: () -> Unit = {},
     onDismissUploadError: (String) -> Unit = {},
+    onContactsClick: () -> Unit = { onFeatureClick("CONTACTS") },
     onLogoutClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -162,7 +163,7 @@ fun TelefamHomeScreen(
                         isOfflineCached = isOfflineCached,
                         onSearchClick = { onFeatureClick("SEARCH") },
                         onNotificationsClick = { onFeatureClick("NOTIFICATIONS") },
-                        onContactsClick = { onFeatureClick("CONTACTS") },
+                        onContactsClick = onContactsClick,
                         modifier = Modifier.widthIn(max = 620.dp)
                     )
 
@@ -804,7 +805,7 @@ private fun TelefamNavigationRail(
 }
 
 @Composable
-private fun ComingSoonModalContent(
+internal fun ComingSoonModalContent(
     featureKey: String
 ) {
     val tokens = LocalTelefamTokens.current
@@ -815,6 +816,8 @@ private fun ComingSoonModalContent(
         "SEARCH" -> stringResource(R.string.cd_search) to TelefamIcons.Search
         "NOTIFICATIONS" -> stringResource(R.string.cd_notifications) to TelefamIcons.Bell
         "CONTACTS" -> stringResource(R.string.cd_contacts) to TelefamIcons.Users
+        "GROUPS" -> stringResource(R.string.contacts_tab_groups) to TelefamIcons.Users
+        "CHANNELS" -> stringResource(R.string.contacts_tab_channels) to TelefamIcons.Send
         "FOLLOWERS" -> stringResource(R.string.profile_followers) to TelefamIcons.Users
         "FOLLOWING" -> stringResource(R.string.profile_following) to TelefamIcons.Users
         else -> stringResource(R.string.profile_tab_posts) to TelefamIcons.Clock

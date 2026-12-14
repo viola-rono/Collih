@@ -5,6 +5,7 @@
 #include <QCryptographicHash>
 #include <QDate>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QImage>
@@ -20,7 +21,9 @@
 #include <QSslConfiguration>
 #include <QSslKey>
 #include <QStandardPaths>
+#include <QTcpSocket>
 #include <QUrl>
+#include <QUrlQuery>
 #include <QUuid>
 
 namespace {
@@ -78,6 +81,7 @@ TelefamDesktopBridge::TelefamDesktopBridge(QObject* parent)
     device_hmac_key_ = settings.value("device_hmac_key").toString();
     access_token_ = settings.value("access_token").toString();
     refresh_token_ = settings.value("refresh_token").toString();
+    firebase_id_token_ = settings.value("auth/firebase_id_token").toString();
     authenticated_ = !refresh_token_.isEmpty();
 
     loadProfileSettings();
@@ -102,8 +106,25 @@ TelefamDesktopBridge::TelefamDesktopBridge(QObject* parent)
         if (authenticated_ && pending_sync_count_ > 0 && !requires_phone_verification_) {
             flushOfflineQueue();
         }
+        if (authenticated_) {
+            flushPendingFollowQueue();
+        }
     });
     sync_retry_timer_.start();
+
+    contacts_hourly_timer_.setInterval(3600000);
+    connect(&contacts_hourly_timer_, &QTimer::timeout, this, [this]() {
+        if (authenticated_) {
+            loadContacts(true);
+        }
+    });
+    contacts_hourly_timer_.start();
+
+    contacts_search_debounce_.setSingleShot(true);
+    contacts_search_debounce_.setInterval(300);
+    connect(&contacts_search_debounce_, &QTimer::timeout, this, [this]() {
+        fetchContactsPage(0, false);
+    });
 }
 
 bool TelefamDesktopBridge::deviceBlocked() const {
@@ -339,6 +360,99 @@ bool TelefamDesktopBridge::isValidAge13Plus(const QString& dobIso) const {
     return age >= 13 && age <= 120;
 }
 
+QString TelefamDesktopBridge::firebaseWebApiKey() const {
+    return qEnvironmentVariable("TELEFAM_FIREBASE_WEB_API_KEY").trimmed();
+}
+
+void TelefamDesktopBridge::sendFirebaseVerificationCode(
+    const QString& e164Phone,
+    const std::function<void(bool ok, const QString& sessionInfo, const QString& errMsg)>& onDone
+) {
+    const QString apiKey = firebaseWebApiKey();
+    if (apiKey.isEmpty()) {
+        onDone(false, QString(), QStringLiteral("Error has occurred, try again"));
+        return;
+    }
+
+    QNetworkRequest req(QUrl(QStringLiteral("https://identitytoolkit.googleapis.com/v1/accounts:sendVerificationCode?key=") + apiKey));
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    const QByteArray body = QJsonDocument(QJsonObject{{"phoneNumber", e164Phone}}).toJson(QJsonDocument::Compact);
+
+    QNetworkReply* reply = nam_.post(req, body);
+    connect(reply, &QNetworkReply::finished, this, [reply, onDone]() {
+        reply->deleteLater();
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (reply->error() != QNetworkReply::NoError && isConnectivityError(reply->error())) {
+            onDone(false, QString(), QStringLiteral("No internet, try again"));
+            return;
+        }
+        if (status >= 200 && status < 300) {
+            const QJsonObject obj = QJsonDocument::fromJson(reply->readAll()).object();
+            const QString sessionInfo = obj.value("sessionInfo").toString();
+            if (!sessionInfo.isEmpty()) {
+                onDone(true, sessionInfo, QString());
+                return;
+            }
+        }
+        onDone(false, QString(), QStringLiteral("Error has occurred, try again"));
+    });
+}
+
+void TelefamDesktopBridge::exchangeFirebaseIdToken(const QString& firebaseIdToken, const QString& suggestedCountryIso) {
+    if (device_blocked_ || firebaseIdToken.trimmed().isEmpty()) {
+        status_banner_ = "Error has occurred, try again";
+        emit statusBannerChanged();
+        return;
+    }
+
+    bootstrapDeviceKey([this, firebaseIdToken, suggestedCountryIso](bool ready) {
+        if (!ready) return;
+
+        const QString effectiveIso = suggestedCountryIso.trimmed().isEmpty()
+            ? country_iso_
+            : suggestedCountryIso.trimmed().toUpper();
+
+        QJsonObject payload{
+            {"firebaseIdToken", firebaseIdToken},
+            {"suggestedCountryIso", effectiveIso}
+        };
+        const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+        const QNetworkRequest req = buildSignedRequest("POST", "/api/v1/auth/firebase", body);
+
+        QNetworkReply* reply = nam_.post(req, body);
+        attachPinningHandlers(reply);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, firebaseIdToken]() {
+            reply->deleteLater();
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (reply->error() != QNetworkReply::NoError && isConnectivityError(reply->error())) {
+                status_banner_ = "No internet, try again";
+                emit statusBannerChanged();
+                return;
+            }
+            if (status >= 200 && status < 300) {
+                const auto doc = QJsonDocument::fromJson(reply->readAll()).object();
+                access_token_ = doc.value("accessToken").toString();
+                refresh_token_ = doc.value("refreshToken").toString();
+                firebase_id_token_ = firebaseIdToken;
+                firebase_verification_session_.clear();
+                QSettings settings("TelefamCompany", "TelefamDesktop");
+                settings.setValue("access_token", access_token_);
+                settings.setValue("refresh_token", refresh_token_);
+                settings.setValue("auth/firebase_id_token", firebase_id_token_);
+                applyUserJson(doc.value("user").toObject());
+                countdown_timer_.stop();
+                status_banner_.clear();
+                emit statusBannerChanged();
+                authenticated_ = true;
+                emit sessionChanged();
+            } else {
+                status_banner_ = "Error has occurred, try again";
+                emit statusBannerChanged();
+            }
+        });
+    });
+}
+
 void TelefamDesktopBridge::requestOtp(const QString& isoCountry, const QString& dialCode, const QString& rawNumber) {
     if (device_blocked_ || !phone_valid_) return;
     if (telefam_evaluate_tamper_risk() != TELEFAM_RISK_NONE) {
@@ -355,7 +469,7 @@ void TelefamDesktopBridge::requestOtp(const QString& isoCountry, const QString& 
             {"phoneNumber", rawNumber}
         };
         const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
-        const QNetworkRequest req = buildSignedRequest("POST", "/api/v1/auth/otp/send", body);
+        const QNetworkRequest req = buildSignedRequest("POST", "/api/v1/auth/firebase/otp/preflight", body);
 
         QNetworkReply* reply = nam_.post(req, body);
         attachPinningHandlers(reply);
@@ -368,10 +482,23 @@ void TelefamDesktopBridge::requestOtp(const QString& isoCountry, const QString& 
                 return;
             }
             if (status >= 200 && status < 300) {
-                status_banner_.clear();
-                emit statusBannerChanged();
-                startCountdown(30);
-                emit otpRequested();
+                const QJsonObject preflight = QJsonDocument::fromJson(reply->readAll()).object();
+                const QString e164 = preflight.value("formattedPhone").toString(formatted_phone_);
+                const int cooldown = preflight.value("resendCooldownSeconds").toInt(30);
+                sendFirebaseVerificationCode(e164, [this, e164, cooldown](bool ok, const QString& sessionInfo, const QString& errMsg) {
+                    if (ok) {
+                        firebase_verification_session_ = sessionInfo;
+                        formatted_phone_ = e164;
+                        emit phoneStateChanged();
+                        status_banner_.clear();
+                        emit statusBannerChanged();
+                        startCountdown(cooldown);
+                        emit otpRequested();
+                    } else {
+                        status_banner_ = errMsg;
+                        emit statusBannerChanged();
+                    }
+                });
             } else {
                 status_banner_ = "Error has occurred, try again";
                 emit statusBannerChanged();
@@ -386,52 +513,211 @@ void TelefamDesktopBridge::verifyOtp(
     const QString& rawNumber,
     const QString& code
 ) {
-    if (device_blocked_ || code.length() != 6) return;
+    Q_UNUSED(dialCode);
+    Q_UNUSED(rawNumber);
+    if (device_blocked_ || code.length() != 6 || firebase_verification_session_.isEmpty()) return;
     if (telefam_evaluate_tamper_risk() != TELEFAM_RISK_NONE) {
         device_blocked_ = true;
         return;
     }
 
-    bootstrapDeviceKey([this, isoCountry, dialCode, rawNumber, code](bool ready) {
-        if (!ready) return;
+    const QString apiKey = firebaseWebApiKey();
+    if (apiKey.isEmpty()) {
+        status_banner_ = "Error has occurred, try again";
+        emit statusBannerChanged();
+        return;
+    }
 
-        QJsonObject payload{
-            {"countryIso", isoCountry},
-            {"dialCode", dialCode},
-            {"phoneNumber", rawNumber},
-            {"otpCode", code}
-        };
-        const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
-        const QNetworkRequest req = buildSignedRequest("POST", "/api/v1/auth/otp/verify", body);
+    QNetworkRequest req(QUrl(QStringLiteral("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPhoneNumber?key=") + apiKey));
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    const QByteArray body = QJsonDocument(QJsonObject{
+        {"sessionInfo", firebase_verification_session_},
+        {"code", code}
+    }).toJson(QJsonDocument::Compact);
 
-        QNetworkReply* reply = nam_.post(req, body);
-        attachPinningHandlers(reply);
-        connect(reply, &QNetworkReply::finished, this, [this, reply]() {
-            reply->deleteLater();
-            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            if (reply->error() != QNetworkReply::NoError && isConnectivityError(reply->error())) {
-                status_banner_ = "No internet, try again";
-                emit statusBannerChanged();
+    QNetworkReply* reply = nam_.post(req, body);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, isoCountry]() {
+        reply->deleteLater();
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (reply->error() != QNetworkReply::NoError && isConnectivityError(reply->error())) {
+            status_banner_ = "No internet, try again";
+            emit statusBannerChanged();
+            return;
+        }
+        if (status >= 200 && status < 300) {
+            const QJsonObject obj = QJsonDocument::fromJson(reply->readAll()).object();
+            const QString idToken = obj.value("idToken").toString();
+            if (!idToken.isEmpty()) {
+                exchangeFirebaseIdToken(idToken, isoCountry);
                 return;
             }
-            if (status >= 200 && status < 300) {
-                const auto doc = QJsonDocument::fromJson(reply->readAll()).object();
-                access_token_ = doc.value("accessToken").toString();
-                refresh_token_ = doc.value("refreshToken").toString();
-                QSettings settings("TelefamCompany", "TelefamDesktop");
-                settings.setValue("access_token", access_token_);
-                settings.setValue("refresh_token", refresh_token_);
-                applyUserJson(doc.value("user").toObject());
-                countdown_timer_.stop();
-                status_banner_.clear();
-                emit statusBannerChanged();
-                authenticated_ = true;
-                emit sessionChanged();
+        }
+        status_banner_ = "Error has occurred, try again";
+        emit statusBannerChanged();
+    });
+}
+
+void TelefamDesktopBridge::signInWithGoogleIdToken(const QString& googleIdToken, const QString& isoCountry) {
+    if (device_blocked_ || googleIdToken.trimmed().isEmpty()) return;
+    const QString apiKey = firebaseWebApiKey();
+    if (apiKey.isEmpty()) {
+        status_banner_ = "Error has occurred, try again";
+        emit statusBannerChanged();
+        return;
+    }
+
+    QNetworkRequest req(QUrl(QStringLiteral("https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key=") + apiKey));
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    const QByteArray body = QJsonDocument(QJsonObject{
+        {"postBody", QStringLiteral("id_token=%1&providerId=google.com").arg(googleIdToken)},
+        {"requestUri", QStringLiteral("https://telefam.company")},
+        {"returnIdpCredential", true},
+        {"returnSecureToken", true}
+    }).toJson(QJsonDocument::Compact);
+
+    QNetworkReply* reply = nam_.post(req, body);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, isoCountry]() {
+        reply->deleteLater();
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (reply->error() != QNetworkReply::NoError && isConnectivityError(reply->error())) {
+            status_banner_ = "No internet, try again";
+            emit statusBannerChanged();
+            return;
+        }
+        if (status >= 200 && status < 300) {
+            const QJsonObject obj = QJsonDocument::fromJson(reply->readAll()).object();
+            const QString firebaseIdToken = obj.value("idToken").toString();
+            if (!firebaseIdToken.isEmpty()) {
+                exchangeFirebaseIdToken(firebaseIdToken, isoCountry);
+                return;
+            }
+        }
+        status_banner_ = "Error has occurred, try again";
+        emit statusBannerChanged();
+    });
+}
+
+void TelefamDesktopBridge::startGoogleSignIn(const QString& isoCountry) {
+    if (device_blocked_) return;
+    const QString clientId = qEnvironmentVariable("TELEFAM_GOOGLE_CLIENT_ID").trimmed();
+    if (clientId.isEmpty() || firebaseWebApiKey().isEmpty()) {
+        status_banner_ = "Error has occurred, try again";
+        emit statusBannerChanged();
+        return;
+    }
+
+    if (oauth_server_) {
+        oauth_server_->close();
+        oauth_server_->deleteLater();
+        oauth_server_ = nullptr;
+    }
+
+    oauth_server_ = new QTcpServer(this);
+    if (!oauth_server_->listen(QHostAddress::LocalHost, 0)) {
+        oauth_server_->deleteLater();
+        oauth_server_ = nullptr;
+        status_banner_ = "Error has occurred, try again";
+        emit statusBannerChanged();
+        return;
+    }
+
+    const quint16 port = oauth_server_->serverPort();
+    const QString redirectUri = QStringLiteral("http://127.0.0.1:%1/callback").arg(port);
+    const QString verifier = QUuid::createUuid().toString(QUuid::Id128) + QUuid::createUuid().toString(QUuid::Id128);
+    const QByteArray challengeHash = QCryptographicHash::hash(verifier.toUtf8(), QCryptographicHash::Sha256);
+    const QString codeChallenge = QString::fromUtf8(challengeHash.toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals));
+    const QString expectedState = QUuid::createUuid().toString(QUuid::Id128);
+
+    connect(oauth_server_, &QTcpServer::newConnection, this, [this, expectedState, redirectUri, verifier, clientId, isoCountry]() {
+        QTcpSocket* socket = oauth_server_->nextPendingConnection();
+        if (!socket) return;
+        connect(socket, &QTcpSocket::readyRead, this, [this, socket, expectedState, redirectUri, verifier, clientId, isoCountry]() {
+            const QByteArray reqBytes = socket->readAll();
+            const QByteArray firstLine = reqBytes.split('\n').value(0);
+            const QList<QByteArray> parts = firstLine.split(' ');
+            QString code;
+            QString state;
+            if (parts.size() >= 2) {
+                const QUrl cbUrl(QStringLiteral("http://127.0.0.1") + QString::fromUtf8(parts[1]));
+                const QUrlQuery q(cbUrl);
+                code = q.queryItemValue("code");
+                state = q.queryItemValue("state");
+            }
+            socket->write("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body><h3>Sign-in complete. Return to Telefam.</h3></body></html>");
+            socket->disconnectFromHost();
+            socket->deleteLater();
+            oauth_server_->close();
+            oauth_server_->deleteLater();
+            oauth_server_ = nullptr;
+
+            if (!code.isEmpty() && state == expectedState) {
+                completeGoogleOAuthCode(code, redirectUri, verifier, clientId, isoCountry);
             } else {
                 status_banner_ = "Error has occurred, try again";
                 emit statusBannerChanged();
             }
         });
+    });
+
+    QUrl authUrl(QStringLiteral("https://accounts.google.com/o/oauth2/v2/auth"));
+    QUrlQuery query;
+    query.addQueryItem("client_id", clientId);
+    query.addQueryItem("redirect_uri", redirectUri);
+    query.addQueryItem("response_type", "code");
+    query.addQueryItem("scope", "openid email profile");
+    query.addQueryItem("code_challenge", codeChallenge);
+    query.addQueryItem("code_challenge_method", "S256");
+    query.addQueryItem("state", expectedState);
+    authUrl.setQuery(query);
+
+    if (!QDesktopServices::openUrl(authUrl)) {
+        oauth_server_->close();
+        oauth_server_->deleteLater();
+        oauth_server_ = nullptr;
+        status_banner_ = "Error has occurred, try again";
+        emit statusBannerChanged();
+    }
+}
+
+void TelefamDesktopBridge::completeGoogleOAuthCode(
+    const QString& authCode,
+    const QString& redirectUri,
+    const QString& codeVerifier,
+    const QString& clientId,
+    const QString& isoCountry
+) {
+    QNetworkRequest req(QUrl(QStringLiteral("https://oauth2.googleapis.com/token")));
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/x-www-form-urlencoded");
+    QUrlQuery params;
+    params.addQueryItem("client_id", clientId);
+    const QString clientSecret = qEnvironmentVariable("TELEFAM_GOOGLE_CLIENT_SECRET").trimmed();
+    if (!clientSecret.isEmpty()) {
+        params.addQueryItem("client_secret", clientSecret);
+    }
+    params.addQueryItem("code", authCode);
+    params.addQueryItem("code_verifier", codeVerifier);
+    params.addQueryItem("grant_type", "authorization_code");
+    params.addQueryItem("redirect_uri", redirectUri);
+
+    QNetworkReply* reply = nam_.post(req, params.toString(QUrl::FullyEncoded).toUtf8());
+    connect(reply, &QNetworkReply::finished, this, [this, reply, isoCountry]() {
+        reply->deleteLater();
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (reply->error() != QNetworkReply::NoError && isConnectivityError(reply->error())) {
+            status_banner_ = "No internet, try again";
+            emit statusBannerChanged();
+            return;
+        }
+        if (status >= 200 && status < 300) {
+            const QJsonObject obj = QJsonDocument::fromJson(reply->readAll()).object();
+            const QString googleIdToken = obj.value("id_token").toString();
+            if (!googleIdToken.isEmpty()) {
+                signInWithGoogleIdToken(googleIdToken, isoCountry);
+                return;
+            }
+        }
+        status_banner_ = "Error has occurred, try again";
+        emit statusBannerChanged();
     });
 }
 
@@ -682,17 +968,33 @@ void TelefamDesktopBridge::requestPhoneLinkOtp(const QString& isoCountry, const 
         {"phoneNumber", rawNumber}
     };
     const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
-    const QNetworkRequest req = buildSignedRequest("POST", "/api/v1/auth/phone/link/send", body);
+    const QNetworkRequest req = buildSignedRequest("POST", "/api/v1/auth/firebase/otp/preflight", body);
     QNetworkReply* reply = nam_.post(req, body);
     attachPinningHandlers(reply);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        if (status >= 200 && status < 300) {
-            status_banner_.clear();
+        if (reply->error() != QNetworkReply::NoError && isConnectivityError(reply->error())) {
+            status_banner_ = "No internet, try again";
             emit statusBannerChanged();
-            startCountdown(30);
-            emit phoneLinkOtpRequested();
+            return;
+        }
+        if (status >= 200 && status < 300) {
+            const QJsonObject preflight = QJsonDocument::fromJson(reply->readAll()).object();
+            const QString e164 = preflight.value("formattedPhone").toString(formatted_phone_);
+            const int cooldown = preflight.value("resendCooldownSeconds").toInt(30);
+            sendFirebaseVerificationCode(e164, [this, cooldown](bool ok, const QString& sessionInfo, const QString& errMsg) {
+                if (ok) {
+                    firebase_challenge_session_ = sessionInfo;
+                    status_banner_.clear();
+                    emit statusBannerChanged();
+                    startCountdown(cooldown);
+                    emit phoneLinkOtpRequested();
+                } else {
+                    status_banner_ = errMsg;
+                    emit statusBannerChanged();
+                }
+            });
         } else {
             status_banner_ = "Error has occurred, try again";
             emit statusBannerChanged();
@@ -701,31 +1003,74 @@ void TelefamDesktopBridge::requestPhoneLinkOtp(const QString& isoCountry, const 
 }
 
 void TelefamDesktopBridge::verifyPhoneLinkOtp(const QString& isoCountry, const QString& dialCode, const QString& rawNumber, const QString& code) {
-    if (!authenticated_ || code.length() != 6) return;
-    QJsonObject payload{
-        {"countryIso", isoCountry},
-        {"dialCode", dialCode},
-        {"phoneNumber", rawNumber},
-        {"otpCode", code}
+    Q_UNUSED(dialCode);
+    Q_UNUSED(rawNumber);
+    if (!authenticated_ || code.length() != 6 || firebase_challenge_session_.isEmpty()) return;
+
+    const QString apiKey = firebaseWebApiKey();
+    if (apiKey.isEmpty()) {
+        status_banner_ = "Error has occurred, try again";
+        emit statusBannerChanged();
+        return;
+    }
+
+    QJsonObject fbPayload{
+        {"sessionInfo", firebase_challenge_session_},
+        {"code", code}
     };
-    const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
-    const QNetworkRequest req = buildSignedRequest("POST", "/api/v1/auth/phone/link/verify", body);
-    QNetworkReply* reply = nam_.post(req, body);
-    attachPinningHandlers(reply);
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
-        reply->deleteLater();
-        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        if (status >= 200 && status < 300) {
-            applyUserJson(QJsonDocument::fromJson(reply->readAll()).object());
-            countdown_timer_.stop();
-            status_banner_.clear();
+    if (!firebase_id_token_.isEmpty()) {
+        fbPayload.insert("idToken", firebase_id_token_);
+    }
+
+    QNetworkRequest fbReq(QUrl(QStringLiteral("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPhoneNumber?key=") + apiKey));
+    fbReq.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    QNetworkReply* fbReply = nam_.post(fbReq, QJsonDocument(fbPayload).toJson(QJsonDocument::Compact));
+    connect(fbReply, &QNetworkReply::finished, this, [this, fbReply, isoCountry]() {
+        fbReply->deleteLater();
+        const int fbStatus = fbReply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (fbReply->error() != QNetworkReply::NoError && isConnectivityError(fbReply->error())) {
+            status_banner_ = "No internet, try again";
             emit statusBannerChanged();
-            emit phoneLinkVerified();
-            flushOfflineQueue();
-        } else {
+            return;
+        }
+        if (fbStatus < 200 || fbStatus >= 300) {
             status_banner_ = "Error has occurred, try again";
             emit statusBannerChanged();
+            return;
         }
+        const QString freshIdToken = QJsonDocument::fromJson(fbReply->readAll()).object().value("idToken").toString();
+        if (freshIdToken.isEmpty()) {
+            status_banner_ = "Error has occurred, try again";
+            emit statusBannerChanged();
+            return;
+        }
+
+        const QByteArray body = QJsonDocument(QJsonObject{
+            {"firebaseIdToken", freshIdToken},
+            {"countryIso", isoCountry}
+        }).toJson(QJsonDocument::Compact);
+        const QNetworkRequest req = buildSignedRequest("POST", "/api/v1/auth/firebase/link-phone", body);
+        QNetworkReply* reply = nam_.post(req, body);
+        attachPinningHandlers(reply);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, freshIdToken]() {
+            reply->deleteLater();
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (status >= 200 && status < 300) {
+                firebase_id_token_ = freshIdToken;
+                firebase_challenge_session_.clear();
+                QSettings settings("TelefamCompany", "TelefamDesktop");
+                settings.setValue("auth/firebase_id_token", firebase_id_token_);
+                applyUserJson(QJsonDocument::fromJson(reply->readAll()).object());
+                countdown_timer_.stop();
+                status_banner_.clear();
+                emit statusBannerChanged();
+                emit phoneLinkVerified();
+                flushOfflineQueue();
+            } else {
+                status_banner_ = "Error has occurred, try again";
+                emit statusBannerChanged();
+            }
+        });
     });
 }
 
@@ -814,6 +1159,420 @@ void TelefamDesktopBridge::flushOfflineQueue() {
     }
 }
 
+void TelefamDesktopBridge::loadContacts(bool forceRefresh) {
+    if (!authenticated_ || device_blocked_) return;
+    fetchContactsPage(0, forceRefresh);
+}
+
+void TelefamDesktopBridge::loadMoreContacts() {
+    if (!authenticated_ || !contacts_has_more_ || contacts_loading_more_ || contacts_loading_) return;
+    fetchContactsPage(contacts_next_page_, false);
+}
+
+void TelefamDesktopBridge::setContactsTab(const QString& tab) {
+    if (contacts_tab_ == tab && contacts_loaded_once_) return;
+    contacts_tab_ = tab;
+    contacts_error_.clear();
+    emit contactsChanged();
+    fetchContactsPage(0, false);
+}
+
+void TelefamDesktopBridge::setContactsSearch(const QString& query) {
+    const QString clean = query.left(64);
+    if (contacts_search_ == clean) return;
+    contacts_search_ = clean;
+    contacts_error_.clear();
+    emit contactsChanged();
+    contacts_search_debounce_.start();
+}
+
+void TelefamDesktopBridge::applyContactsFilter(const QString& countryIso, const QString& relationship) {
+    contacts_country_filter_ = countryIso.trimmed().toUpper();
+    contacts_relationship_filter_ = relationship.trimmed().toUpper();
+    contacts_error_.clear();
+    emit contactsChanged();
+    fetchContactsPage(0, false);
+}
+
+void TelefamDesktopBridge::setContactsSort(const QString& sort) {
+    if (contacts_sort_ == sort) return;
+    contacts_sort_ = sort;
+    contacts_error_.clear();
+    emit contactsChanged();
+    fetchContactsPage(0, false);
+}
+
+void TelefamDesktopBridge::dismissContactsError() {
+    contacts_error_.clear();
+    emit contactsChanged();
+}
+
+void TelefamDesktopBridge::fetchContactsPage(int page, bool forceRefresh) {
+    const bool isDefaultUnfiltered = (page == 0) &&
+        contacts_tab_ == "ALL" &&
+        contacts_search_.trimmed().isEmpty() &&
+        contacts_country_filter_.isEmpty() &&
+        contacts_relationship_filter_.isEmpty() &&
+        contacts_sort_ == "DEFAULT";
+
+    QSettings settings("TelefamCompany", "TelefamDesktop");
+    const qint64 lastSyncedMs = settings.value("contacts/last_synced_ms", 0).toLongLong();
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+
+    if (!forceRefresh && isDefaultUnfiltered && lastSyncedMs > 0 && (nowMs - lastSyncedMs) < 3600000) {
+        const QByteArray rawCached = settings.value("contacts/cached_items_json").toByteArray();
+        const QJsonArray cachedArr = QJsonDocument::fromJson(rawCached).array();
+        if (!cachedArr.isEmpty()) {
+            contacts_list_.clear();
+            for (const auto& v : cachedArr) {
+                contacts_list_.append(v.toObject().toVariantMap());
+            }
+            const QByteArray rawCountries = settings.value("contacts/cached_countries_json").toByteArray();
+            const QJsonArray cArr = QJsonDocument::fromJson(rawCountries).array();
+            contacts_countries_.clear();
+            for (const auto& c : cArr) {
+                contacts_countries_.append(c.toObject().toVariantMap());
+            }
+            contacts_has_more_ = false;
+            contacts_offline_ = false;
+            contacts_loading_ = false;
+            contacts_loaded_once_ = true;
+            emit contactsChanged();
+            flushPendingFollowQueue();
+            return;
+        }
+    }
+
+    if (page == 0) {
+        contacts_loading_ = !contacts_loaded_once_ || contacts_list_.isEmpty();
+    } else {
+        contacts_loading_more_ = true;
+    }
+    contacts_error_.clear();
+    emit contactsChanged();
+
+    flushPendingFollowQueue([this, page, isDefaultUnfiltered]() {
+        QUrlQuery query;
+        query.addQueryItem("tab", contacts_tab_);
+        query.addQueryItem("sort", contacts_sort_);
+        query.addQueryItem("page", QString::number(qMax(0, page)));
+        query.addQueryItem("pageSize", "25");
+        if (!contacts_search_.trimmed().isEmpty()) {
+            query.addQueryItem("q", contacts_search_.trimmed());
+        }
+        if (!contacts_country_filter_.isEmpty()) {
+            query.addQueryItem("country", contacts_country_filter_);
+        }
+        if (!contacts_relationship_filter_.isEmpty()) {
+            query.addQueryItem("relationship", contacts_relationship_filter_);
+        }
+
+        const QString path = "/api/v1/contacts?" + query.toString(QUrl::FullyEncoded);
+        const QNetworkRequest req = buildSignedRequest("GET", path, QByteArray());
+        QNetworkReply* reply = nam_.get(req);
+        attachPinningHandlers(reply);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, page, isDefaultUnfiltered]() {
+            reply->deleteLater();
+            contacts_loading_ = false;
+            contacts_loading_more_ = false;
+            contacts_loaded_once_ = true;
+
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (reply->error() != QNetworkReply::NoError && isConnectivityError(reply->error())) {
+                if (page == 0) {
+                    applyOfflineContactsCache();
+                } else {
+                    contacts_offline_ = true;
+                    contacts_has_more_ = false;
+                    emit contactsChanged();
+                }
+                return;
+            }
+            if (status == 401) {
+                logout();
+                return;
+            }
+            if (status < 200 || status >= 300) {
+                contacts_error_ = "Error has occurred, try again";
+                emit contactsChanged();
+                return;
+            }
+
+            const QJsonObject rootObj = QJsonDocument::fromJson(reply->readAll()).object();
+            const QJsonArray itemsArr = rootObj.value("items").toArray();
+            const QJsonArray countriesArr = rootObj.value("availableCountries").toArray();
+
+            QVariantMap pendingByTarget;
+            QSettings settings("TelefamCompany", "TelefamDesktop");
+            const QStringList pQueue = settings.value("contacts/pending_follow_queue").toStringList();
+            for (const QString& raw : pQueue) {
+                const QJsonObject pObj = QJsonDocument::fromJson(raw.toUtf8()).object();
+                pendingByTarget.insert(pObj.value("targetUserId").toString(), pObj.value("optimisticRelationship").toString());
+            }
+
+            QJsonArray normalizedArr;
+            QVariantList newItems;
+            for (const auto& v : itemsArr) {
+                QJsonObject o = v.toObject();
+                const QString id = o.value("id").toString();
+                if (pendingByTarget.contains(id)) {
+                    o.insert("relationship", pendingByTarget.value(id).toString());
+                }
+                const QString rawAvatar = o.value("avatarUrl").toString();
+                o.insert("avatarUrl", resolveDesktopMediaUrl(rawAvatar));
+                normalizedArr.append(o);
+                newItems.append(o.toVariantMap());
+            }
+
+            if (page == 0) {
+                contacts_list_ = newItems;
+            } else {
+                QSet<QString> seen;
+                for (const QVariant& itemVar : contacts_list_) {
+                    seen.insert(itemVar.toMap().value("id").toString());
+                }
+                for (const QVariant& itemVar : newItems) {
+                    const QString id = itemVar.toMap().value("id").toString();
+                    if (!seen.contains(id)) {
+                        contacts_list_.append(itemVar);
+                        seen.insert(id);
+                    }
+                }
+            }
+
+            if (!countriesArr.isEmpty()) {
+                contacts_countries_.clear();
+                for (const auto& c : countriesArr) {
+                    contacts_countries_.append(c.toObject().toVariantMap());
+                }
+            }
+
+            contacts_has_more_ = rootObj.value("hasMore").toBool(false);
+            contacts_next_page_ = rootObj.value("nextPage").toInt(page + 1);
+            contacts_offline_ = false;
+            contacts_error_.clear();
+
+            if (isDefaultUnfiltered) {
+                settings.setValue("contacts/cached_items_json", QJsonDocument(normalizedArr).toJson(QJsonDocument::Compact));
+                settings.setValue("contacts/cached_countries_json", QJsonDocument(countriesArr).toJson(QJsonDocument::Compact));
+                settings.setValue("contacts/last_synced_ms", static_cast<qint64>(rootObj.value("syncedAtEpochMillis").toDouble(static_cast<double>(QDateTime::currentMSecsSinceEpoch()))));
+            }
+            emit contactsChanged();
+        });
+    });
+}
+
+void TelefamDesktopBridge::applyOfflineContactsCache() {
+    QSettings settings("TelefamCompany", "TelefamDesktop");
+    const QJsonArray cachedArr = QJsonDocument::fromJson(settings.value("contacts/cached_items_json").toByteArray()).array();
+    const QJsonArray countriesArr = QJsonDocument::fromJson(settings.value("contacts/cached_countries_json").toByteArray()).array();
+
+    QString q = contacts_search_.trimmed().toLower();
+    if (q.startsWith('@')) q = q.mid(1);
+
+    contacts_list_.clear();
+    for (const auto& v : cachedArr) {
+        const QVariantMap item = v.toObject().toVariantMap();
+        const QString rel = item.value("relationship").toString();
+        const QString cIso = item.value("countryIso").toString();
+        const QString cName = item.value("countryName").toString();
+        const QString name = item.value("displayName").toString();
+        const QString handle = item.value("handle").toString();
+
+        bool tabOk = true;
+        if (contacts_tab_ == "FOLLOWERS") {
+            tabOk = (rel == "FOLLOW_BACK" || rel == "FRIENDS");
+        } else if (contacts_tab_ == "FOLLOWING") {
+            tabOk = (rel == "FOLLOWING" || rel == "FRIENDS");
+        }
+        const bool countryOk = contacts_country_filter_.isEmpty() || cIso.compare(contacts_country_filter_, Qt::CaseInsensitive) == 0;
+        const bool relOk = contacts_relationship_filter_.isEmpty() || rel == contacts_relationship_filter_;
+        const bool qOk = q.isEmpty() ||
+            name.toLower().contains(q) ||
+            handle.toLower().contains(q) ||
+            cIso.toLower().contains(q) ||
+            cName.toLower().contains(q);
+        if (tabOk && countryOk && relOk && qOk) {
+            contacts_list_.append(item);
+        }
+    }
+
+    contacts_countries_.clear();
+    for (const auto& c : countriesArr) {
+        contacts_countries_.append(c.toObject().toVariantMap());
+    }
+    contacts_has_more_ = false;
+    contacts_offline_ = true;
+    emit contactsChanged();
+}
+
+void TelefamDesktopBridge::toggleContactFollow(const QString& targetUserId) {
+    if (!authenticated_ || contacts_mutating_ids_.contains(targetUserId)) return;
+
+    int foundIdx = -1;
+    QString currentRel = "NONE";
+    for (int i = 0; i < contacts_list_.size(); ++i) {
+        const QVariantMap m = contacts_list_[i].toMap();
+        if (m.value("id").toString() == targetUserId) {
+            foundIdx = i;
+            currentRel = m.value("relationship").toString();
+            break;
+        }
+    }
+    if (foundIdx < 0) return;
+
+    QString actionType = "FOLLOW";
+    QString optimisticRel = "FOLLOWING";
+    if (currentRel == "FOLLOW_BACK") {
+        actionType = "FOLLOW";
+        optimisticRel = "FRIENDS";
+    } else if (currentRel == "FOLLOWING") {
+        actionType = "UNFOLLOW";
+        optimisticRel = "NONE";
+    } else if (currentRel == "FRIENDS") {
+        actionType = "UNFOLLOW";
+        optimisticRel = "FOLLOW_BACK";
+    }
+
+    contacts_mutating_ids_.insert(targetUserId);
+    QVariantMap updated = contacts_list_[foundIdx].toMap();
+    updated.insert("relationship", optimisticRel);
+    contacts_list_[foundIdx] = updated;
+    contacts_error_.clear();
+    emit contactsChanged();
+
+    updateCachedContactRelationship(targetUserId, optimisticRel);
+
+    QSettings settings("TelefamCompany", "TelefamDesktop");
+    QStringList queue = settings.value("contacts/pending_follow_queue").toStringList();
+    QString rollbackBaseline = currentRel;
+    QStringList filteredQueue;
+    for (const QString& raw : queue) {
+        const QJsonObject existing = QJsonDocument::fromJson(raw.toUtf8()).object();
+        if (existing.value("targetUserId").toString() == targetUserId) {
+            rollbackBaseline = existing.value("previousRelationship").toString(currentRel);
+        } else {
+            filteredQueue.append(raw);
+        }
+    }
+    QJsonObject entry{
+        {"targetUserId", targetUserId},
+        {"actionType", actionType},
+        {"previousRelationship", rollbackBaseline},
+        {"optimisticRelationship", optimisticRel},
+        {"createdAt", QDateTime::currentMSecsSinceEpoch()}
+    };
+    filteredQueue.append(QString::fromUtf8(QJsonDocument(entry).toJson(QJsonDocument::Compact)));
+    settings.setValue("contacts/pending_follow_queue", filteredQueue);
+
+    flushPendingFollowQueue([this, targetUserId]() {
+        contacts_mutating_ids_.remove(targetUserId);
+    });
+}
+
+void TelefamDesktopBridge::updateCachedContactRelationship(const QString& targetUserId, const QString& relationship, int mutualCount) {
+    QSettings settings("TelefamCompany", "TelefamDesktop");
+    QJsonArray cachedArr = QJsonDocument::fromJson(settings.value("contacts/cached_items_json").toByteArray()).array();
+    bool changed = false;
+    for (int i = 0; i < cachedArr.size(); ++i) {
+        QJsonObject obj = cachedArr[i].toObject();
+        if (obj.value("id").toString() == targetUserId) {
+            obj.insert("relationship", relationship);
+            if (mutualCount >= 0) {
+                obj.insert("mutualCount", mutualCount);
+            }
+            cachedArr[i] = obj;
+            changed = true;
+            break;
+        }
+    }
+    if (changed) {
+        settings.setValue("contacts/cached_items_json", QJsonDocument(cachedArr).toJson(QJsonDocument::Compact));
+    }
+}
+
+void TelefamDesktopBridge::flushPendingFollowQueue(const std::function<void()>& onDone) {
+    QSettings settings("TelefamCompany", "TelefamDesktop");
+    QStringList queue = settings.value("contacts/pending_follow_queue").toStringList();
+    if (queue.isEmpty()) {
+        if (onDone) onDone();
+        return;
+    }
+
+    const QString firstRaw = queue.takeFirst();
+    settings.setValue("contacts/pending_follow_queue", queue);
+
+    const QJsonObject entry = QJsonDocument::fromJson(firstRaw.toUtf8()).object();
+    const QString targetId = entry.value("targetUserId").toString();
+    const QString actionType = entry.value("actionType").toString();
+    const QString previousRel = entry.value("previousRelationship").toString("NONE");
+    const QString path = "/api/v1/contacts/" + targetId + "/follow";
+
+    const QNetworkRequest req = buildSignedRequest(actionType == "FOLLOW" ? "POST" : "DELETE", path, QByteArray());
+    QNetworkReply* reply = (actionType == "FOLLOW") ? nam_.post(req, QByteArray()) : nam_.deleteResource(req);
+    attachPinningHandlers(reply);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, targetId, previousRel, firstRaw, onDone]() {
+        reply->deleteLater();
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (reply->error() != QNetworkReply::NoError && isConnectivityError(reply->error())) {
+            QSettings s("TelefamCompany", "TelefamDesktop");
+            QStringList q = s.value("contacts/pending_follow_queue").toStringList();
+            q.prepend(firstRaw);
+            s.setValue("contacts/pending_follow_queue", q);
+            contacts_offline_ = true;
+            emit contactsChanged();
+            if (onDone) onDone();
+            return;
+        }
+        if (status >= 200 && status < 300) {
+            const QJsonObject obj = QJsonDocument::fromJson(reply->readAll()).object();
+            const QString rel = obj.value("relationship").toString();
+            const int mutuals = obj.value("mutualCount").toInt(0);
+            updateCachedContactRelationship(targetId, rel, mutuals);
+            for (int i = 0; i < contacts_list_.size(); ++i) {
+                QVariantMap m = contacts_list_[i].toMap();
+                if (m.value("id").toString() == targetId) {
+                    m.insert("relationship", rel);
+                    m.insert("mutualCount", mutuals);
+                    contacts_list_[i] = m;
+                    break;
+                }
+            }
+            contacts_offline_ = false;
+            emit contactsChanged();
+            flushPendingFollowQueue(onDone);
+        } else if (status == 429) {
+            updateCachedContactRelationship(targetId, previousRel);
+            for (int i = 0; i < contacts_list_.size(); ++i) {
+                QVariantMap m = contacts_list_[i].toMap();
+                if (m.value("id").toString() == targetId) {
+                    m.insert("relationship", previousRel);
+                    contacts_list_[i] = m;
+                    break;
+                }
+            }
+            contacts_error_ = "Error has occurred, try again later";
+            emit contactsChanged();
+            flushPendingFollowQueue(onDone);
+        } else if (status == 401) {
+            logout();
+            if (onDone) onDone();
+        } else {
+            updateCachedContactRelationship(targetId, previousRel);
+            for (int i = 0; i < contacts_list_.size(); ++i) {
+                QVariantMap m = contacts_list_[i].toMap();
+                if (m.value("id").toString() == targetId) {
+                    m.insert("relationship", previousRel);
+                    contacts_list_[i] = m;
+                    break;
+                }
+            }
+            emit contactsChanged();
+            flushPendingFollowQueue(onDone);
+        }
+    });
+}
+
 void TelefamDesktopBridge::logout() {
     if (!access_token_.isEmpty() && !device_hmac_key_.isEmpty()) {
         const QNetworkRequest req = buildSignedRequest("POST", "/api/v1/auth/logout", QByteArray());
@@ -824,10 +1583,23 @@ void TelefamDesktopBridge::logout() {
     QSettings settings("TelefamCompany", "TelefamDesktop");
     settings.remove("access_token");
     settings.remove("refresh_token");
+    settings.remove("auth/firebase_id_token");
     settings.remove("profile/pending_queue");
+    settings.remove("contacts/cached_items_json");
+    settings.remove("contacts/cached_countries_json");
+    settings.remove("contacts/last_synced_ms");
+    settings.remove("contacts/pending_follow_queue");
     access_token_.clear();
     refresh_token_.clear();
+    firebase_id_token_.clear();
+    firebase_verification_session_.clear();
+    firebase_challenge_session_.clear();
     authenticated_ = false;
     pending_sync_count_ = 0;
+    contacts_list_.clear();
+    contacts_countries_.clear();
+    contacts_loaded_once_ = false;
+    contacts_error_.clear();
+    emit contactsChanged();
     emit sessionChanged();
 }

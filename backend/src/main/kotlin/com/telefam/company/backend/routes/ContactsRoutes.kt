@@ -1,6 +1,7 @@
 package com.telefam.company.backend.routes
 
 import com.telefam.company.backend.config.BackendConfig
+import com.telefam.company.backend.db.DatabaseFactory
 import com.telefam.company.backend.db.UserFollowsTable
 import com.telefam.company.backend.db.UsersTable
 import com.telefam.company.backend.models.ApiErrorResponse
@@ -12,10 +13,15 @@ import com.telefam.company.backend.models.ContactTabFilter
 import com.telefam.company.backend.models.ContactsPageResponse
 import com.telefam.company.backend.models.CountryOptionDto
 import com.telefam.company.backend.security.AttestationVerifier
+import com.telefam.company.backend.security.AuditLogger
+import com.telefam.company.backend.security.CryptoPrimitives
+import com.telefam.company.backend.security.ProfileSanitizer
+import com.telefam.company.backend.security.RateLimitWindow
 import com.telefam.company.backend.security.RequestSignatureVerifier
 import com.telefam.company.backend.security.SecurityStore
 import com.telefam.company.backend.services.TokenService
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.auth.authenticate
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
@@ -24,45 +30,37 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
-import org.jetbrains.exposed.sql.SqlExpressionBuilder.neq
 import org.jetbrains.exposed.sql.and
 import org.jetbrains.exposed.sql.deleteWhere
 import org.jetbrains.exposed.sql.insert
+import org.jetbrains.exposed.sql.or
 import org.jetbrains.exposed.sql.selectAll
-import org.jetbrains.exposed.sql.transactions.transaction
 import java.time.Instant
+import java.util.Locale
 import java.util.UUID
 
-private val countryNames = mapOf(
-    "KE" to "Kenya",
-    "US" to "United States",
-    "GB" to "United Kingdom",
-    "UG" to "Uganda",
-    "TZ" to "Tanzania",
-    "NG" to "Nigeria",
-    "ZA" to "South Africa",
-    "CA" to "Canada",
-    "AU" to "Australia",
-    "IN" to "India"
-)
+private fun resolveCountryName(isoCode: String): String {
+    val cleanIso = isoCode.trim().uppercase(Locale.ENGLISH)
+    if (cleanIso.length != 2) return cleanIso
+    val resolved = runCatching {
+        Locale.Builder().setRegion(cleanIso).build().getDisplayCountry(Locale.ENGLISH)
+    }.getOrNull().orEmpty()
+    return resolved.ifBlank { cleanIso }
+}
 
-private fun countryName(iso: String): String = countryNames[iso.uppercase()] ?: iso
+private fun sanitizeSearchQuery(raw: String?): String =
+    raw.orEmpty()
+        .replace(Regex("[\\p{Cntrl}<>\"'`\\\\]"), "")
+        .trim()
+        .take(64)
 
-private fun parseTab(value: String?): ContactTabFilter =
-    value?.let { runCatching { ContactTabFilter.valueOf(it.uppercase()) }.getOrNull() } ?: ContactTabFilter.ALL
-
-private fun parseSort(value: String?): ContactSortOption =
-    value?.let { runCatching { ContactSortOption.valueOf(it.uppercase()) }.getOrNull() } ?: ContactSortOption.DEFAULT
-
-private fun relationship(
-    viewerId: UUID,
-    targetId: UUID,
-    following: Set<UUID>,
-    followers: Set<UUID>
+private fun computeRelationship(
+    viewerFollowsTarget: Boolean,
+    targetFollowsViewer: Boolean
 ): ContactRelationshipState = when {
-    targetId in following && targetId in followers -> ContactRelationshipState.FRIENDS
-    targetId in following -> ContactRelationshipState.FOLLOWING
-    targetId in followers -> ContactRelationshipState.FOLLOW_BACK
+    viewerFollowsTarget && targetFollowsViewer -> ContactRelationshipState.FRIENDS
+    targetFollowsViewer -> ContactRelationshipState.FOLLOW_BACK
+    viewerFollowsTarget -> ContactRelationshipState.FOLLOWING
     else -> ContactRelationshipState.NONE
 }
 
@@ -76,191 +74,348 @@ fun Route.registerContactsRoutes(
     authenticate("telefam-jwt") {
         route("/api/v1/contacts") {
             get {
-                val (viewerId, _, _) = call.authorizeAuthenticatedCall(
+                val (userId, _, _) = call.authorizeAuthenticatedCall(
                     config = config,
                     securityStore = securityStore,
                     signatureVerifier = signatureVerifier,
                     attestationVerifier = attestationVerifier,
                     tokenService = tokenService,
-                    rateLimitBucketPrefix = "contacts_get",
-                    rateLimitMax = 60,
+                    rateLimitBucketPrefix = "contacts_list",
+                    rateLimitMax = 120,
                     rateLimitWindowSeconds = 60L
                 ) ?: return@get
 
-                val page = call.request.queryParameters["page"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-                val pageSize = call.request.queryParameters["pageSize"]?.toIntOrNull()?.coerceIn(1, 50) ?: 20
-                val query = call.request.queryParameters["q"]?.trim()?.lowercase().orEmpty()
-                val tab = parseTab(call.request.queryParameters["tab"])
-                val sort = parseSort(call.request.queryParameters["sort"])
+                val params = call.request.queryParameters
+                val page = (params["page"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+                val pageSize = (params["pageSize"]?.toIntOrNull() ?: 25).coerceIn(1, 50)
+                val tab = ContactTabFilter.entries.firstOrNull {
+                    it.name.equals(params["tab"], ignoreCase = true)
+                } ?: ContactTabFilter.ALL
+                val sort = ContactSortOption.entries.firstOrNull {
+                    it.name.equals(params["sort"], ignoreCase = true)
+                } ?: ContactSortOption.DEFAULT
+                val countryFilter = params["country"]?.let { ProfileSanitizer.validateCountryIso(it) }
+                val relationshipFilter = ContactRelationshipState.entries.firstOrNull {
+                    it.name.equals(params["relationship"], ignoreCase = true)
+                }
+                val searchQuery = sanitizeSearchQuery(params["q"])
+                val searchLower = searchQuery.lowercase(Locale.ENGLISH)
+                val nowMillis = System.currentTimeMillis()
 
-                val result = transaction {
-                    val following = UserFollowsTable.selectAll()
-                        .where { UserFollowsTable.followerId eq viewerId }
-                        .map { it[UserFollowsTable.followeeId] }
-                        .toSet()
-                    val followers = UserFollowsTable.selectAll()
-                        .where { UserFollowsTable.followeeId eq viewerId }
-                        .map { it[UserFollowsTable.followerId] }
-                        .toSet()
+                val response = DatabaseFactory.viewerTransaction(userId) {
+                    val viewerRow = UsersTable
+                        .select(UsersTable.id, UsersTable.countryIso, UsersTable.status)
+                        .where { UsersTable.id eq userId }
+                        .firstOrNull()
+                        ?: return@viewerTransaction null
+                    if (viewerRow[UsersTable.status] != "ACTIVE") {
+                        return@viewerTransaction null
+                    }
+                    val viewerCountry = viewerRow[UsersTable.countryIso].uppercase(Locale.ENGLISH)
 
-                    val candidates = UsersTable.selectAll()
-                        .where { (UsersTable.status eq "ACTIVE") and (UsersTable.id neq viewerId) }
-                        .mapNotNull { row ->
-                            val id = row[UsersTable.id]
-                            val iso = row[UsersTable.countryIso]
-                            val country = countryName(iso)
-                            val searchable = listOf(row[UsersTable.displayName], row[UsersTable.handle], iso, country)
-                                .joinToString(" ").lowercase()
-                            if (query.isNotEmpty() && !searchable.contains(query)) return@mapNotNull null
+                    val activeUsers = UsersTable
+                        .select(
+                            UsersTable.id,
+                            UsersTable.displayName,
+                            UsersTable.handle,
+                            UsersTable.countryIso,
+                            UsersTable.avatarUrl,
+                            UsersTable.updatedAt
+                        )
+                        .where { (UsersTable.status eq "ACTIVE") and (UsersTable.id neq userId) }
+                        .toList()
 
-                            val rel = relationship(viewerId, id, following, followers)
-                            if (tab == ContactTabFilter.FOLLOWERS && id !in followers) return@mapNotNull null
-                            if (tab == ContactTabFilter.FOLLOWING && id !in following) return@mapNotNull null
+                    val viewerFollows = HashSet<UUID>()
+                    val followsViewer = HashSet<UUID>()
+                    val followeeEdges = HashMap<UUID, MutableSet<UUID>>()
+                    val followerEdges = HashMap<UUID, MutableSet<UUID>>()
 
-                            ContactDirectoryItemDto(
-                                id = id.toString(),
-                                displayName = row[UsersTable.displayName],
-                                handle = row[UsersTable.handle],
-                                avatarUrl = tokenService.signMediaUrl(row[UsersTable.avatarUrl]),
-                                countryIso = iso,
-                                countryName = country,
-                                relationship = rel,
-                                mutualCount = 0,
-                                suggestionScore = (if (iso == "KE") 10 else 0) +
-                                    (if (rel == ContactRelationshipState.FOLLOW_BACK) 100 else 0),
-                                updatedAtEpochMillis = row[UsersTable.updatedAt].toEpochMilli()
-                            )
+                    UserFollowsTable.selectAll().forEach { row ->
+                        val fId = row[UserFollowsTable.followerId]
+                        val tId = row[UserFollowsTable.followeeId]
+                        if (fId == userId) {
+                            viewerFollows += tId
                         }
+                        if (tId == userId) {
+                            followsViewer += fId
+                        }
+                        followeeEdges.getOrPut(fId) { HashSet() }.add(tId)
+                        followerEdges.getOrPut(tId) { HashSet() }.add(fId)
+                    }
 
-                    val sorted = when (sort) {
-                        ContactSortOption.COUNTRY -> candidates.sortedWith(compareBy({ it.countryName }, { it.displayName }))
-                        ContactSortOption.NEWEST -> candidates.sortedByDescending { it.updatedAtEpochMillis }
-                        ContactSortOption.MUTUALS -> candidates.sortedWith(compareByDescending<ContactDirectoryItemDto> { it.mutualCount }.thenBy { it.displayName })
-                        ContactSortOption.DEFAULT -> candidates.sortedWith(
-                            compareByDescending<ContactDirectoryItemDto> { it.suggestionScore }
-                                .thenBy { it.displayName.lowercase() }
+                    val countryOptions = activeUsers
+                        .map { it[UsersTable.countryIso].uppercase(Locale.ENGLISH) }
+                        .distinct()
+                        .map { iso -> CountryOptionDto(iso = iso, name = resolveCountryName(iso)) }
+                        .sortedBy { it.name }
+
+                    val allCandidates = activeUsers.map { row ->
+                        val targetId = row[UsersTable.id]
+                        val targetCountryIso = row[UsersTable.countryIso].uppercase(Locale.ENGLISH)
+                        val targetCountryName = resolveCountryName(targetCountryIso)
+                        val rel = computeRelationship(
+                            viewerFollowsTarget = targetId in viewerFollows,
+                            targetFollowsViewer = targetId in followsViewer
+                        )
+                        val mutuals = viewerFollows.count { mid ->
+                            mid != targetId &&
+                                (followeeEdges[mid]?.contains(targetId) == true ||
+                                    followerEdges[mid]?.contains(targetId) == true)
+                        }
+                        val updatedMs = row[UsersTable.updatedAt].toEpochMilli()
+                        val recencyBonus = when {
+                            nowMillis - updatedMs <= 86_400_000L -> 15
+                            nowMillis - updatedMs <= 7 * 86_400_000L -> 8
+                            else -> 0
+                        }
+                        val relWeight = when (rel) {
+                            ContactRelationshipState.FOLLOW_BACK -> 55
+                            ContactRelationshipState.FRIENDS -> 20
+                            ContactRelationshipState.FOLLOWING -> 10
+                            ContactRelationshipState.NONE -> 0
+                        }
+                        val sameCountryWeight = if (targetCountryIso == viewerCountry) 35 else 0
+                        val mutualWeight = (mutuals * 12).coerceAtMost(60)
+                        val suggestionScore = relWeight + sameCountryWeight + mutualWeight + recencyBonus
+
+                        ContactDirectoryItemDto(
+                            id = targetId.toString(),
+                            displayName = row[UsersTable.displayName],
+                            handle = row[UsersTable.handle],
+                            avatarUrl = tokenService.signMediaUrl(row[UsersTable.avatarUrl]),
+                            countryIso = targetCountryIso,
+                            countryName = targetCountryName,
+                            relationship = rel,
+                            mutualCount = mutuals,
+                            suggestionScore = suggestionScore,
+                            updatedAtEpochMillis = updatedMs
                         )
                     }
-                    val start = (page * pageSize).coerceAtMost(sorted.size)
-                    val end = (start + pageSize).coerceAtMost(sorted.size)
-                    val items = sorted.subList(start, end)
+
+                    val filtered = allCandidates.filter { item ->
+                        val tabMatches = when (tab) {
+                            ContactTabFilter.ALL -> true
+                            ContactTabFilter.FOLLOWERS -> item.relationship == ContactRelationshipState.FOLLOW_BACK ||
+                                item.relationship == ContactRelationshipState.FRIENDS
+                            ContactTabFilter.FOLLOWING -> item.relationship == ContactRelationshipState.FOLLOWING ||
+                                item.relationship == ContactRelationshipState.FRIENDS
+                        }
+                        val countryMatches = countryFilter == null || item.countryIso.equals(countryFilter, ignoreCase = true)
+                        val relMatches = relationshipFilter == null || item.relationship == relationshipFilter
+                        val queryMatches = searchLower.isEmpty() ||
+                            item.displayName.lowercase(Locale.ENGLISH).contains(searchLower) ||
+                            item.handle.lowercase(Locale.ENGLISH).contains(searchLower) ||
+                            item.countryName.lowercase(Locale.ENGLISH).contains(searchLower) ||
+                            item.countryIso.lowercase(Locale.ENGLISH).contains(searchLower)
+                        tabMatches && countryMatches && relMatches && queryMatches
+                    }
+
+                    val sorted = when (sort) {
+                        ContactSortOption.DEFAULT -> filtered.sortedWith(
+                            compareByDescending<ContactDirectoryItemDto> { it.suggestionScore }
+                                .thenByDescending { it.updatedAtEpochMillis }
+                                .thenBy { it.displayName.lowercase(Locale.ENGLISH) }
+                        )
+                        ContactSortOption.MUTUALS -> filtered.sortedWith(
+                            compareByDescending<ContactDirectoryItemDto> { it.mutualCount }
+                                .thenByDescending { it.suggestionScore }
+                                .thenBy { it.displayName.lowercase(Locale.ENGLISH) }
+                        )
+                        ContactSortOption.COUNTRY -> filtered.sortedWith(
+                            compareByDescending<ContactDirectoryItemDto> { it.countryIso == viewerCountry }
+                                .thenBy { it.countryName.lowercase(Locale.ENGLISH) }
+                                .thenByDescending { it.suggestionScore }
+                                .thenBy { it.displayName.lowercase(Locale.ENGLISH) }
+                        )
+                        ContactSortOption.NEWEST -> filtered.sortedWith(
+                            compareByDescending<ContactDirectoryItemDto> { it.updatedAtEpochMillis }
+                                .thenBy { it.displayName.lowercase(Locale.ENGLISH) }
+                        )
+                    }
+
+                    val startIndex = (page * pageSize).coerceAtMost(sorted.size)
+                    val endIndex = (startIndex + pageSize).coerceAtMost(sorted.size)
+                    val pageItems = sorted.subList(startIndex, endIndex)
+                    val hasMore = endIndex < sorted.size
+
                     ContactsPageResponse(
-                        items = items,
+                        items = pageItems,
                         page = page,
                         pageSize = pageSize,
-                        hasMore = end < sorted.size,
-                        nextPage = if (end < sorted.size) page + 1 else null,
-                        syncedAtEpochMillis = Instant.now().toEpochMilli(),
-                        availableCountries = countryNames.entries.sortedBy { it.value }.map { CountryOptionDto(it.key, it.value) }
+                        hasMore = hasMore,
+                        nextPage = if (hasMore) page + 1 else null,
+                        syncedAtEpochMillis = nowMillis,
+                        availableCountries = countryOptions
                     )
                 }
-                call.respond(HttpStatusCode.OK, result)
-            }
 
-            post("/{targetUserId}/follow") {
-                val targetId = call.parameters["targetUserId"]?.let { runCatching { UUID.fromString(it) }.getOrNull() }
-                if (targetId == null) {
-                    call.respond(HttpStatusCode.BadRequest, ApiErrorResponse(code = "INVALID_INPUT"))
-                    return@post
-                }
-                val (viewerId, _, _) = call.authorizeAuthenticatedCall(
-                    config = config,
-                    securityStore = securityStore,
-                    signatureVerifier = signatureVerifier,
-                    attestationVerifier = attestationVerifier,
-                    tokenService = tokenService,
-                    rateLimitBucketPrefix = "contacts_follow_auth",
-                    rateLimitMax = 60,
-                    rateLimitWindowSeconds = 60L
-                ) ?: return@post
-
-                if (viewerId == targetId) {
-                    call.respond(HttpStatusCode.BadRequest, ApiErrorResponse(code = "INVALID_INPUT"))
-                    return@post
-                }
-                val limit = securityStore.checkMultiWindowLimits(
-                    listOf(
-                        com.telefam.company.backend.security.RateLimitWindow("follow:$viewerId:minute", 20, 60L),
-                        com.telefam.company.backend.security.RateLimitWindow("follow:$viewerId:hour", 120, 3600L),
-                        com.telefam.company.backend.security.RateLimitWindow("follow:$viewerId:day", 500, 86400L)
-                    )
-                )
-                if (!limit.allowed) {
-                    call.respond(HttpStatusCode.TooManyRequests, ApiErrorResponse(code = "RATE_LIMITED", message = "Error has occurred, try again later", retryAfterSeconds = limit.retryAfterSeconds))
-                    return@post
-                }
-
-                val response = transaction {
-                    val target = UsersTable.selectAll().where { (UsersTable.id eq targetId) and (UsersTable.status eq "ACTIVE") }.firstOrNull()
-                        ?: return@transaction null
-                    val exists = UserFollowsTable.selectAll().where {
-                        (UserFollowsTable.followerId eq viewerId) and (UserFollowsTable.followeeId eq targetId)
-                    }.any()
-                    if (!exists) {
-                        UserFollowsTable.insert {
-                            it[followerId] = viewerId
-                            it[followeeId] = targetId
-                            it[createdAt] = Instant.now()
-                        }
-                    }
-                    val reciprocal = UserFollowsTable.selectAll().where {
-                        (UserFollowsTable.followerId eq targetId) and (UserFollowsTable.followeeId eq viewerId)
-                    }.any()
-                    ContactFollowMutationResponse(
-                        targetUserId = target[UsersTable.id].toString(),
-                        relationship = if (reciprocal) ContactRelationshipState.FRIENDS else ContactRelationshipState.FOLLOWING,
-                        serverTimeEpochMillis = Instant.now().toEpochMilli()
-                    )
-                }
                 if (response == null) {
-                    call.respond(HttpStatusCode.NotFound, ApiErrorResponse(code = "NOT_FOUND"))
-                } else {
-                    call.respond(HttpStatusCode.OK, response)
-                }
-            }
-
-            delete("/{targetUserId}/follow") {
-                val targetId = call.parameters["targetUserId"]?.let { runCatching { UUID.fromString(it) }.getOrNull() }
-                if (targetId == null) {
-                    call.respond(HttpStatusCode.BadRequest, ApiErrorResponse(code = "INVALID_INPUT"))
-                    return@delete
-                }
-                val (viewerId, _, _) = call.authorizeAuthenticatedCall(
-                    config = config,
-                    securityStore = securityStore,
-                    signatureVerifier = signatureVerifier,
-                    attestationVerifier = attestationVerifier,
-                    tokenService = tokenService,
-                    rateLimitBucketPrefix = "contacts_unfollow_auth",
-                    rateLimitMax = 60,
-                    rateLimitWindowSeconds = 60L
-                ) ?: return@delete
-                val limit = securityStore.checkMultiWindowLimits(
-                    listOf(
-                        com.telefam.company.backend.security.RateLimitWindow("follow:$viewerId:minute", 20, 60L),
-                        com.telefam.company.backend.security.RateLimitWindow("follow:$viewerId:hour", 120, 3600L),
-                        com.telefam.company.backend.security.RateLimitWindow("follow:$viewerId:day", 500, 86400L)
-                    )
-                )
-                if (!limit.allowed) {
-                    call.respond(HttpStatusCode.TooManyRequests, ApiErrorResponse(code = "RATE_LIMITED", message = "Error has occurred, try again later", retryAfterSeconds = limit.retryAfterSeconds))
-                    return@delete
-                }
-                val response = transaction {
-                    UserFollowsTable.deleteWhere {
-                        (UserFollowsTable.followerId eq viewerId) and (UserFollowsTable.followeeId eq targetId)
-                    }
-                    val reciprocal = UserFollowsTable.selectAll().where {
-                        (UserFollowsTable.followerId eq targetId) and (UserFollowsTable.followeeId eq viewerId)
-                    }.any()
-                    ContactFollowMutationResponse(
-                        targetUserId = targetId.toString(),
-                        relationship = if (reciprocal) ContactRelationshipState.FOLLOW_BACK else ContactRelationshipState.NONE,
-                        serverTimeEpochMillis = Instant.now().toEpochMilli()
-                    )
+                    call.respond(HttpStatusCode.Unauthorized, ApiErrorResponse(code = "UNAUTHORIZED"))
+                    return@get
                 }
                 call.respond(HttpStatusCode.OK, response)
             }
+
+            post("/{targetUserId}/follow") {
+                handleFollowMutation(
+                    call = call,
+                    follow = true,
+                    config = config,
+                    securityStore = securityStore,
+                    signatureVerifier = signatureVerifier,
+                    attestationVerifier = attestationVerifier,
+                    tokenService = tokenService
+                )
+            }
+
+            delete("/{targetUserId}/follow") {
+                handleFollowMutation(
+                    call = call,
+                    follow = false,
+                    config = config,
+                    securityStore = securityStore,
+                    signatureVerifier = signatureVerifier,
+                    attestationVerifier = attestationVerifier,
+                    tokenService = tokenService
+                )
+            }
         }
     }
+}
+
+private suspend fun handleFollowMutation(
+    call: ApplicationCall,
+    follow: Boolean,
+    config: BackendConfig,
+    securityStore: SecurityStore,
+    signatureVerifier: RequestSignatureVerifier,
+    attestationVerifier: AttestationVerifier,
+    tokenService: TokenService
+) {
+    val rawBody = if (follow) call.receiveBoundedText().orEmpty() else ""
+    val bodyBytes = rawBody.toByteArray(Charsets.UTF_8)
+
+    val (userId, headers, ipHash) = call.authorizeAuthenticatedCall(
+        config = config,
+        securityStore = securityStore,
+        signatureVerifier = signatureVerifier,
+        attestationVerifier = attestationVerifier,
+        tokenService = tokenService,
+        bodyBytes = bodyBytes,
+        rateLimitBucketPrefix = "contacts_follow_gate",
+        rateLimitMax = 2000,
+        rateLimitWindowSeconds = 60L
+    ) ?: return
+
+    val deviceHash = CryptoPrimitives.sha256Hex(headers.deviceId)
+    val rl = securityStore.checkMultiWindowLimits(
+        listOf(
+            RateLimitWindow("follow_min:$userId", limit = 20, windowSeconds = 60L),
+            RateLimitWindow("follow_hr:$userId", limit = 120, windowSeconds = 3600L),
+            RateLimitWindow("follow_day:$userId", limit = 500, windowSeconds = 86400L)
+        )
+    )
+    if (!rl.allowed) {
+        AuditLogger.log(
+            eventType = "FOLLOW_RATE_LIMITED",
+            severity = "WARN",
+            outcome = "RATE_LIMITED",
+            detail = "Per-account follow rate limit exceeded",
+            userId = userId,
+            deviceIdHash = deviceHash,
+            ipHash = ipHash
+        )
+        call.respond(
+            HttpStatusCode.TooManyRequests,
+            ApiErrorResponse(
+                code = "RATE_LIMITED",
+                message = "Error has occurred, try again later",
+                retryAfterSeconds = rl.retryAfterSeconds
+            )
+        )
+        return
+    }
+
+    val targetUuid = call.parameters["targetUserId"]?.let { raw ->
+        runCatching { UUID.fromString(raw) }.getOrNull()
+    }
+    if (targetUuid == null || targetUuid == userId) {
+        call.respond(HttpStatusCode.BadRequest, ApiErrorResponse(code = "INVALID_INPUT"))
+        return
+    }
+
+    val now = Instant.now()
+    val mutation = DatabaseFactory.viewerTransaction(userId) {
+        val targetRow = UsersTable
+            .select(UsersTable.id, UsersTable.status)
+            .where { UsersTable.id eq targetUuid }
+            .firstOrNull()
+        if (targetRow == null || targetRow[UsersTable.status] != "ACTIVE") {
+            return@viewerTransaction null
+        }
+
+        if (follow) {
+            val alreadyFollowing = UserFollowsTable.selectAll()
+                .where { (UserFollowsTable.followerId eq userId) and (UserFollowsTable.followeeId eq targetUuid) }
+                .any()
+            if (!alreadyFollowing) {
+                UserFollowsTable.insert {
+                    it[followerId] = userId
+                    it[followeeId] = targetUuid
+                    it[createdAt] = now
+                }
+            }
+        } else {
+            UserFollowsTable.deleteWhere {
+                (UserFollowsTable.followerId eq userId) and (UserFollowsTable.followeeId eq targetUuid)
+            }
+        }
+
+        val viewerFollowsTarget = follow
+        val targetFollowsViewer = UserFollowsTable.selectAll()
+            .where { (UserFollowsTable.followerId eq targetUuid) and (UserFollowsTable.followeeId eq userId) }
+            .any()
+
+        val viewerFollowees = UserFollowsTable
+            .select(UserFollowsTable.followeeId)
+            .where { UserFollowsTable.followerId eq userId }
+            .mapTo(HashSet()) { it[UserFollowsTable.followeeId] }
+
+        val targetConnected = UserFollowsTable
+            .select(UserFollowsTable.followerId, UserFollowsTable.followeeId)
+            .where { (UserFollowsTable.followerId eq targetUuid) or (UserFollowsTable.followeeId eq targetUuid) }
+            .flatMapTo(HashSet()) { row ->
+                val other = if (row[UserFollowsTable.followerId] == targetUuid) {
+                    row[UserFollowsTable.followeeId]
+                } else {
+                    row[UserFollowsTable.followerId]
+                }
+                listOf(other)
+            }
+
+        val mutuals = viewerFollowees.count { it != targetUuid && it in targetConnected }
+
+        ContactFollowMutationResponse(
+            targetUserId = targetUuid.toString(),
+            relationship = computeRelationship(viewerFollowsTarget, targetFollowsViewer),
+            mutualCount = mutuals,
+            serverTimeEpochMillis = System.currentTimeMillis()
+        )
+    }
+
+    if (mutation == null) {
+        call.respond(HttpStatusCode.NotFound, ApiErrorResponse(code = "NOT_FOUND"))
+        return
+    }
+
+    AuditLogger.log(
+        eventType = if (follow) "CONTACT_FOLLOWED" else "CONTACT_UNFOLLOWED",
+        severity = "INFO",
+        outcome = "UPDATED",
+        detail = "${if (follow) "Followed" else "Unfollowed"} user $targetUuid -> ${mutation.relationship.name}",
+        userId = userId,
+        deviceIdHash = deviceHash,
+        ipHash = ipHash
+    )
+    call.respond(HttpStatusCode.OK, mutation)
 }

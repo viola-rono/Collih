@@ -27,6 +27,10 @@ import com.telefam.company.android.network.ContactTabFilter
 import com.telefam.company.android.network.CountryCatalog
 import com.telefam.company.android.network.CountryDirectoryOption
 import com.telefam.company.android.network.CountryOption
+import com.telefam.company.android.network.FirebaseAuthExchangePayload
+import com.telefam.company.android.network.FirebasePhoneLinkPayload
+import com.telefam.company.android.network.FirebasePhonePreflightPayload
+import com.telefam.company.android.network.FirebasePhonePreflightResult
 import com.telefam.company.android.network.GoogleSignInPayload
 import com.telefam.company.android.network.NetworkResult
 import com.telefam.company.android.network.SendOtpPayload
@@ -223,6 +227,33 @@ class TelefamRepository(
         ContactsSyncWorker.scheduleHourlyRefresh(context, baseUrl, isDebugBuild)
 
         syncInBackgroundOrNow()
+    }
+
+    suspend fun preflightFirebasePhoneOtp(
+        country: CountryOption,
+        phone: String
+    ): NetworkResult<FirebasePhonePreflightResult> {
+        if (!evaluateSecurityGate()) return NetworkResult.DeviceBlocked
+        return networkClient.preflightFirebasePhoneOtp(
+            FirebasePhonePreflightPayload(country.isoCode, country.dialCode, phone)
+        )
+    }
+
+    suspend fun authenticateWithFirebaseIdToken(firebaseIdToken: String): NetworkResult<AuthSessionPayload> {
+        if (!evaluateSecurityGate()) return NetworkResult.DeviceBlocked
+        val suggestedIso = suggestInitialCountry().isoCode
+        val result = networkClient.authenticateWithFirebase(
+            FirebaseAuthExchangePayload(
+                firebaseIdToken = firebaseIdToken,
+                suggestedCountryIso = suggestedIso
+            )
+        )
+        if (result is NetworkResult.Success) {
+            persistSession(result.data)
+        } else if (result is NetworkResult.DeviceBlocked) {
+            _sessionState.value = SessionBootstrapState.DeviceTampered
+        }
+        return result
     }
 
     suspend fun sendOtp(country: CountryOption, phone: String): NetworkResult<SendOtpResult> {
@@ -484,6 +515,36 @@ class TelefamRepository(
             runCatching { File(path).delete() }
         }
         dao.deleteUpload(taskId)
+    }
+
+    suspend fun linkPhoneViaFirebase(
+        firebaseIdToken: String,
+        countryIso: String
+    ): NetworkResult<CachedUserProfile> {
+        if (!evaluateSecurityGate()) return NetworkResult.DeviceBlocked
+        val res = networkClient.linkPhoneViaFirebase(
+            FirebasePhoneLinkPayload(
+                firebaseIdToken = firebaseIdToken,
+                countryIso = countryIso
+            )
+        )
+        if (res is NetworkResult.Success) {
+            val latest = vault.loadSession()
+            if (latest != null) {
+                vault.saveSession(
+                    latest.copy(
+                        user = res.data,
+                        needsServerSync = false,
+                        lastSyncedEpochMillis = System.currentTimeMillis()
+                    )
+                )
+            }
+            dao.upsertProfile(CachedProfileEntity.fromProfile(res.data, json = json))
+            dao.releasePhoneGatedUploads(res.data.id, System.currentTimeMillis())
+            updateAuthenticatedProfile(res.data, isOffline = false)
+            flushOrScheduleSync()
+        }
+        return res
     }
 
     suspend fun sendPhoneLinkOtp(country: CountryOption, phone: String): NetworkResult<SendOtpResult> {

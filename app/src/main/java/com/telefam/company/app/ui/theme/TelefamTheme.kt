@@ -46,7 +46,8 @@ data class TelefamTokens(
     val iconChipSurface: Color,
     val navBarSurface: Color,
     val navBarBorder: Color,
-    val watermarkPlane: Color
+    val watermarkPlane: Color,
+    val friendsGreen: Color
 )
 
 private val LightTokens = TelefamTokens(
@@ -67,7 +68,8 @@ private val LightTokens = TelefamTokens(
     iconChipSurface = Color(0xFFECEEF2),
     navBarSurface = Color(0xFFFFFFFF),
     navBarBorder = Color(0xFFE5E7EB),
-    watermarkPlane = Color(0xFFF7CCD1)
+    watermarkPlane = Color(0xFFF7CCD1),
+    friendsGreen = Color(0xFF1EA853)
 )
 
 private val DarkTokens = TelefamTokens(
@@ -88,7 +90,8 @@ private val DarkTokens = TelefamTokens(
     iconChipSurface = Color(0xFF1C1C22),
     navBarSurface = Color(0xFF0A0A0C),
     navBarBorder = Color(0xFF1E1E24),
-    watermarkPlane = Color(0xFF341217)
+    watermarkPlane = Color(0xFF341217),
+    friendsGreen = Color(0xFF1EA853)
 )
 
 val LocalTelefamTokens = staticCompositionLocalOf { LightTokens }

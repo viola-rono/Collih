@@ -21,6 +21,7 @@ qt_add_qml_module(telefam_desktop
     QML_FILES
         qml/Main.qml
         qml/OwnerProfileView.qml
+        qml/ContactsView.qml
     RESOURCES
         resources/telefam_icon.png
 )

@@ -3,6 +3,7 @@ import SwiftUI
 enum TelefamPalette {
     static let crimsonPrimary = Color(red: 0.851, green: 0.016, blue: 0.086)
     static let crimsonDeep = Color(red: 0.659, green: 0.0, blue: 0.055)
+    static let friendsGreen = Color(red: 0.118, green: 0.659, blue: 0.325)
 
     static func authBackground(for scheme: ColorScheme) -> LinearGradient {
         if scheme == .dark {
@@ -21,6 +22,10 @@ enum TelefamPalette {
 
     static func cardSurface(for scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(red: 0.086, green: 0.086, blue: 0.106) : .white
+    }
+
+    static func chipSurface(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0.11, green: 0.11, blue: 0.133) : Color(red: 0.925, green: 0.933, blue: 0.949)
     }
 
     static func homeBackground(for scheme: ColorScheme) -> Color {

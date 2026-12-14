@@ -7,6 +7,10 @@ import com.telefam.company.backend.models.ApiErrorResponse
 import com.telefam.company.backend.models.AuthSessionResponse
 import com.telefam.company.backend.models.DeviceKeyBootstrapRequest
 import com.telefam.company.backend.models.DeviceKeyBootstrapResponse
+import com.telefam.company.backend.models.FirebaseAuthExchangeRequest
+import com.telefam.company.backend.models.FirebasePhoneLinkRequest
+import com.telefam.company.backend.models.FirebasePhonePreflightRequest
+import com.telefam.company.backend.models.FirebasePhonePreflightResponse
 import com.telefam.company.backend.models.GoogleSignInRequest
 import com.telefam.company.backend.models.RefreshTokenRequest
 import com.telefam.company.backend.models.SendOtpRequest
@@ -20,6 +24,7 @@ import com.telefam.company.backend.security.PhoneValidator
 import com.telefam.company.backend.security.ProfileSanitizer
 import com.telefam.company.backend.security.RequestSignatureVerifier
 import com.telefam.company.backend.security.SecurityStore
+import com.telefam.company.backend.services.FirebaseIdTokenVerifier
 import com.telefam.company.backend.services.GoogleIdTokenVerifier
 import com.telefam.company.backend.services.RefreshOutcome
 import com.telefam.company.backend.services.SmsDeliveryService
@@ -53,6 +58,12 @@ private fun uniqueHandleFor(candidateGenerator: () -> String): String {
     return "tele_${UUID.randomUUID().toString().replace("-", "").take(10)}"
 }
 
+private sealed interface FirebaseAccountResolution {
+    data class Resolved(val userId: UUID) : FirebaseAccountResolution
+    data object Conflict : FirebaseAccountResolution
+    data object Locked : FirebaseAccountResolution
+}
+
 fun Route.registerAuthRoutes(
     config: BackendConfig,
     securityStore: SecurityStore,
@@ -60,6 +71,7 @@ fun Route.registerAuthRoutes(
     attestationVerifier: AttestationVerifier,
     smsService: SmsDeliveryService,
     googleVerifier: GoogleIdTokenVerifier,
+    firebaseVerifier: FirebaseIdTokenVerifier,
     tokenService: TokenService
 ) {
     val json = Json { ignoreUnknownKeys = false }
@@ -129,6 +141,301 @@ fun Route.registerAuthRoutes(
     }
 
     route("/api/v1/auth") {
+        post("/firebase/otp/preflight") {
+            val (req, headers) = call.receiveVerifiedRequest<FirebasePhonePreflightRequest>(
+                signatureVerifier = signatureVerifier,
+                attestationVerifier = attestationVerifier,
+                trustProxyHeaders = config.trustProxyHeaders
+            ) ?: return@post
+
+            val e164 = PhoneValidator.validateAndNormalize(req.countryIso, req.dialCode, req.phoneNumber)
+            if (e164 == null) {
+                call.respond(HttpStatusCode.BadRequest, ApiErrorResponse(code = "INVALID_PHONE"))
+                return@post
+            }
+
+            val deviceHash = CryptoPrimitives.sha256Hex(headers.deviceId)
+            val ipHash = CryptoPrimitives.sha256Hex(call.clientIpAddress(config.trustProxyHeaders))
+            val phoneHash = CryptoPrimitives.sha256Hex(e164)
+
+            val rlDecision = securityStore.checkAndIncrementOtpBuckets(
+                deviceHash = deviceHash,
+                ipHash = ipHash,
+                phoneHash = phoneHash,
+                maxPerHour = 2,
+                windowSeconds = 3600L
+            )
+            if (!rlDecision.allowed) {
+                AuditLogger.log(
+                    eventType = "FIREBASE_OTP_RATE_LIMITED",
+                    severity = "MEDIUM",
+                    outcome = "THROTTLED",
+                    detail = "Exceeded 2/hr OTP dispatch limit",
+                    deviceIdHash = deviceHash,
+                    ipHash = ipHash
+                )
+                call.respond(
+                    HttpStatusCode.TooManyRequests,
+                    ApiErrorResponse(
+                        code = "RATE_LIMITED",
+                        message = "Error has occurred, try again",
+                        retryAfterSeconds = rlDecision.retryAfterSeconds
+                    )
+                )
+                return@post
+            }
+
+            call.respond(
+                HttpStatusCode.OK,
+                FirebasePhonePreflightResponse(
+                    formattedPhone = e164,
+                    resendCooldownSeconds = 30L
+                )
+            )
+        }
+
+        post("/firebase") {
+            val (req, headers) = call.receiveVerifiedRequest<FirebaseAuthExchangeRequest>(
+                signatureVerifier = signatureVerifier,
+                attestationVerifier = attestationVerifier,
+                trustProxyHeaders = config.trustProxyHeaders
+            ) ?: return@post
+
+            val deviceHash = CryptoPrimitives.sha256Hex(headers.deviceId)
+            val ipHash = CryptoPrimitives.sha256Hex(call.clientIpAddress(config.trustProxyHeaders))
+            val rl = securityStore.checkRateLimit("firebase_auth:$deviceHash:$ipHash", limit = 20, windowSeconds = 900L)
+            if (!rl.allowed) {
+                call.respond(
+                    HttpStatusCode.TooManyRequests,
+                    ApiErrorResponse(code = "RATE_LIMITED", retryAfterSeconds = rl.retryAfterSeconds)
+                )
+                return@post
+            }
+
+            val identity = firebaseVerifier.verify(req.firebaseIdToken)
+            if (identity == null) {
+                AuditLogger.log(
+                    eventType = "FIREBASE_TOKEN_INVALID",
+                    severity = "HIGH",
+                    outcome = "REJECTED",
+                    detail = "Firebase ID token verification failed",
+                    deviceIdHash = deviceHash,
+                    ipHash = ipHash
+                )
+                call.respond(HttpStatusCode.Unauthorized, ApiErrorResponse(code = "INVALID_FIREBASE_TOKEN"))
+                return@post
+            }
+
+            if (identity.signInProvider != "phone" && identity.signInProvider != "google.com") {
+                AuditLogger.log(
+                    eventType = "FIREBASE_PROVIDER_BLOCKED",
+                    severity = "HIGH",
+                    outcome = "REJECTED",
+                    detail = "Unsupported Firebase provider: ${identity.signInProvider}",
+                    deviceIdHash = deviceHash,
+                    ipHash = ipHash
+                )
+                call.respond(HttpStatusCode.Forbidden, ApiErrorResponse(code = "UNSUPPORTED_AUTH_PROVIDER"))
+                return@post
+            }
+            if (identity.signInProvider == "phone" && identity.phoneNumber.isNullOrBlank()) {
+                call.respond(HttpStatusCode.Unauthorized, ApiErrorResponse(code = "INVALID_FIREBASE_TOKEN"))
+                return@post
+            }
+            if (identity.signInProvider == "google.com" &&
+                !identity.emailVerified &&
+                identity.googleSubject.isNullOrBlank()
+            ) {
+                call.respond(HttpStatusCode.Unauthorized, ApiErrorResponse(code = "INVALID_FIREBASE_TOKEN"))
+                return@post
+            }
+
+            val hintedCountry = ProfileSanitizer.validateCountryIso(req.suggestedCountryIso) ?: "KE"
+            val now = Instant.now()
+
+            val resolution: FirebaseAccountResolution = transaction {
+                val byUid = UsersTable.selectAll()
+                    .where { UsersTable.firebaseUid eq identity.uid }
+                    .firstOrNull()
+
+                if (byUid != null) {
+                    if (byUid[UsersTable.status] != "ACTIVE") {
+                        return@transaction FirebaseAccountResolution.Locked
+                    }
+                    val uidRowId = byUid[UsersTable.id]
+                    val phoneConflict = identity.phoneNumber != null && UsersTable.selectAll()
+                        .where { (UsersTable.phoneE164 eq identity.phoneNumber) and (UsersTable.id neq uidRowId) }
+                        .any()
+                    val googleConflict = identity.googleSubject != null && UsersTable.selectAll()
+                        .where { (UsersTable.googleSub eq identity.googleSubject) and (UsersTable.id neq uidRowId) }
+                        .any()
+                    if (phoneConflict || googleConflict) {
+                        return@transaction FirebaseAccountResolution.Conflict
+                    }
+                    UsersTable.update({ UsersTable.id eq uidRowId }) {
+                        if (identity.phoneNumber != null) {
+                            it[phoneE164] = identity.phoneNumber
+                            it[phoneVerified] = true
+                            it[requiresPhoneVerification] = false
+                        }
+                        if (identity.googleSubject != null && byUid[UsersTable.googleSub] == null) {
+                            it[googleSub] = identity.googleSubject
+                        }
+                        if (identity.emailVerified && identity.email != null) {
+                            it[email] = identity.email
+                        }
+                        if (byUid[UsersTable.avatarUrl].isNullOrBlank() && identity.avatarUrl != null) {
+                            it[avatarUrl] = identity.avatarUrl
+                        }
+                        it[updatedAt] = now
+                    }
+                    return@transaction FirebaseAccountResolution.Resolved(uidRowId)
+                }
+
+                // Auto-link legacy account by verified phone number
+                val byPhone = identity.phoneNumber?.let { verifiedPhone ->
+                    UsersTable.selectAll().where { UsersTable.phoneE164 eq verifiedPhone }.firstOrNull()
+                }
+                if (byPhone != null) {
+                    val existingUid = byPhone[UsersTable.firebaseUid]
+                    if (existingUid != null && existingUid != identity.uid) {
+                        return@transaction FirebaseAccountResolution.Conflict
+                    }
+                    if (byPhone[UsersTable.status] != "ACTIVE") {
+                        return@transaction FirebaseAccountResolution.Locked
+                    }
+                    val rowId = byPhone[UsersTable.id]
+                    UsersTable.update({ UsersTable.id eq rowId }) {
+                        it[firebaseUid] = identity.uid
+                        it[phoneVerified] = true
+                        it[requiresPhoneVerification] = false
+                        it[updatedAt] = now
+                    }
+                    return@transaction FirebaseAccountResolution.Resolved(rowId)
+                }
+
+                // Auto-link legacy Google account by google_sub or verified Google-origin email
+                val byGoogle = identity.googleSubject?.let { sub ->
+                    UsersTable.selectAll().where { UsersTable.googleSub eq sub }.firstOrNull()
+                } ?: if (identity.emailVerified && identity.email != null) {
+                    UsersTable.selectAll()
+                        .where { (UsersTable.email eq identity.email) and (UsersTable.authProvider eq "GOOGLE") }
+                        .firstOrNull()
+                } else {
+                    null
+                }
+                if (byGoogle != null) {
+                    val existingUid = byGoogle[UsersTable.firebaseUid]
+                    if (existingUid != null && existingUid != identity.uid) {
+                        return@transaction FirebaseAccountResolution.Conflict
+                    }
+                    if (byGoogle[UsersTable.status] != "ACTIVE") {
+                        return@transaction FirebaseAccountResolution.Locked
+                    }
+                    val rowId = byGoogle[UsersTable.id]
+                    UsersTable.update({ UsersTable.id eq rowId }) {
+                        it[firebaseUid] = identity.uid
+                        if (identity.googleSubject != null && byGoogle[UsersTable.googleSub] == null) {
+                            it[googleSub] = identity.googleSubject
+                        }
+                        if (identity.emailVerified && identity.email != null) {
+                            it[email] = identity.email
+                        }
+                        if (byGoogle[UsersTable.avatarUrl].isNullOrBlank() && identity.avatarUrl != null) {
+                            it[avatarUrl] = identity.avatarUrl
+                        }
+                        it[updatedAt] = now
+                    }
+                    return@transaction FirebaseAccountResolution.Resolved(rowId)
+                }
+
+                // New user registration
+                val newId = UUID.randomUUID()
+                val isPhoneOrigin = identity.signInProvider == "phone" || identity.phoneNumber != null
+                val generatedHandle = uniqueHandleFor {
+                    if (isPhoneOrigin) {
+                        ProfileSanitizer.generatePhoneDefaultUsername()
+                    } else {
+                        ProfileSanitizer.generateGoogleDefaultUsername(identity.email ?: identity.displayName)
+                    }
+                }
+                val defaultName = if (isPhoneOrigin) {
+                    ProfileSanitizer.generatePhoneDefaultName()
+                } else {
+                    ProfileSanitizer.generateGoogleDefaultName(identity.displayName)
+                }
+
+                UsersTable.insert {
+                    it[id] = newId
+                    it[firebaseUid] = identity.uid
+                    it[phoneE164] = identity.phoneNumber
+                    it[googleSub] = identity.googleSubject
+                    it[email] = if (identity.emailVerified) identity.email else null
+                    it[displayName] = defaultName
+                    it[handle] = generatedHandle
+                    it[bio] = ""
+                    it[dateOfBirth] = null
+                    it[gender] = "PREFER_NOT_TO_SAY"
+                    it[countryIso] = hintedCountry
+                    it[authProvider] = if (isPhoneOrigin) "PHONE" else "GOOGLE"
+                    it[phoneVerified] = identity.phoneNumber != null
+                    it[requiresPhoneVerification] = false
+                    it[avatarUrl] = if (isPhoneOrigin) null else identity.avatarUrl
+                    it[backgroundUrlsJson] = "[]"
+                    it[verifiedBadge] = false
+                    it[role] = "USER"
+                    it[status] = "ACTIVE"
+                    it[createdAt] = now
+                    it[updatedAt] = now
+                }
+                FirebaseAccountResolution.Resolved(newId)
+            }
+
+            val userId = when (resolution) {
+                is FirebaseAccountResolution.Resolved -> resolution.userId
+                FirebaseAccountResolution.Conflict -> {
+                    AuditLogger.log(
+                        eventType = "FIREBASE_UID_CONFLICT",
+                        severity = "HIGH",
+                        outcome = "REJECTED",
+                        detail = "Conflicting Firebase UID link attempt",
+                        deviceIdHash = deviceHash,
+                        ipHash = ipHash
+                    )
+                    call.respond(HttpStatusCode.Conflict, ApiErrorResponse(code = "ACCOUNT_LINK_CONFLICT"))
+                    return@post
+                }
+                FirebaseAccountResolution.Locked -> {
+                    call.respond(HttpStatusCode.Forbidden, ApiErrorResponse(code = "ACCOUNT_LOCKED"))
+                    return@post
+                }
+            }
+
+            val session = tokenService.issueNewSession(
+                userId = userId,
+                deviceId = headers.deviceId,
+                platform = headers.platform
+            )
+            AuditLogger.log(
+                eventType = "FIREBASE_AUTH_SUCCESS",
+                severity = "INFO",
+                outcome = "AUTHENTICATED",
+                detail = "Firebase session issued (${identity.signInProvider})",
+                userId = userId,
+                deviceIdHash = deviceHash,
+                ipHash = ipHash
+            )
+            call.respond(
+                HttpStatusCode.OK,
+                AuthSessionResponse(
+                    accessToken = session.accessToken,
+                    refreshToken = session.refreshToken,
+                    expiresInSeconds = session.expiresInSeconds,
+                    user = session.user
+                )
+            )
+        }
+
         post("/otp/send") {
             val (req, headers) = call.receiveVerifiedRequest<SendOtpRequest>(
                 signatureVerifier = signatureVerifier,
@@ -696,6 +1003,102 @@ fun Route.registerAuthRoutes(
                     severity = "INFO",
                     outcome = "VERIFIED",
                     detail = "User phone verified & linked",
+                    userId = userId,
+                    deviceIdHash = deviceHash,
+                    ipHash = ipHash
+                )
+                call.respond(HttpStatusCode.OK, updatedProfile)
+            }
+
+            post("/firebase/link-phone") {
+                val (req, headers) = call.receiveVerifiedRequest<FirebasePhoneLinkRequest>(
+                    signatureVerifier = signatureVerifier,
+                    attestationVerifier = attestationVerifier,
+                    trustProxyHeaders = config.trustProxyHeaders
+                ) ?: return@post
+
+                val principal = call.principal<JWTPrincipal>()
+                val userId = principal?.subject?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+                val sid = principal?.getClaim("sid", String::class)?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+                val did = principal?.getClaim("did", String::class).orEmpty()
+                val deviceHash = CryptoPrimitives.sha256Hex(headers.deviceId)
+                val ipHash = CryptoPrimitives.sha256Hex(call.clientIpAddress(config.trustProxyHeaders))
+
+                if (userId == null || sid == null ||
+                    !CryptoPrimitives.constantTimeEquals(did, deviceHash) ||
+                    !tokenService.isSessionActive(sid)
+                ) {
+                    call.respond(HttpStatusCode.Unauthorized, ApiErrorResponse(code = "UNAUTHORIZED"))
+                    return@post
+                }
+
+                val rl = securityStore.checkRateLimit("firebase_phone_link:$userId:$ipHash", limit = 10, windowSeconds = 900L)
+                if (!rl.allowed) {
+                    call.respond(
+                        HttpStatusCode.TooManyRequests,
+                        ApiErrorResponse(code = "RATE_LIMITED", retryAfterSeconds = rl.retryAfterSeconds)
+                    )
+                    return@post
+                }
+
+                val verified = firebaseVerifier.verify(req.firebaseIdToken)
+                val verifiedPhone = verified?.phoneNumber
+                if (verified == null || verifiedPhone.isNullOrBlank()) {
+                    call.respond(HttpStatusCode.Unauthorized, ApiErrorResponse(code = "INVALID_FIREBASE_TOKEN"))
+                    return@post
+                }
+
+                val normalizedIso = req.countryIso?.let { ProfileSanitizer.validateCountryIso(it) }
+                val now = Instant.now()
+
+                val updatedProfile = transaction {
+                    val userRow = UsersTable.selectAll()
+                        .where { UsersTable.id eq userId }
+                        .firstOrNull() ?: return@transaction null
+                    if (userRow[UsersTable.status] != "ACTIVE") return@transaction null
+
+                    val existingUid = userRow[UsersTable.firebaseUid]
+                    if (existingUid != null && existingUid != verified.uid) {
+                        return@transaction null
+                    }
+                    val uidTakenByOther = existingUid == null && UsersTable.selectAll()
+                        .where { (UsersTable.firebaseUid eq verified.uid) and (UsersTable.id neq userId) }
+                        .any()
+                    if (uidTakenByOther) {
+                        return@transaction null
+                    }
+                    val phoneTakenByOther = UsersTable.selectAll()
+                        .where { (UsersTable.phoneE164 eq verifiedPhone) and (UsersTable.id neq userId) }
+                        .any()
+                    if (phoneTakenByOther) {
+                        return@transaction null
+                    }
+
+                    UsersTable.update({ UsersTable.id eq userId }) {
+                        it[firebaseUid] = verified.uid
+                        it[phoneE164] = verifiedPhone
+                        if (normalizedIso != null) {
+                            it[countryIso] = normalizedIso
+                        }
+                        it[phoneVerified] = true
+                        it[requiresPhoneVerification] = false
+                        it[updatedAt] = now
+                    }
+                    val updated = UsersTable.selectAll().where { UsersTable.id eq userId }.firstOrNull()
+                        ?: return@transaction null
+                    TokenService.toUserProfileDto(updated, tokenService.mediaUrlSigner)
+                }
+
+                if (updatedProfile == null) {
+                    call.respond(HttpStatusCode.Conflict, ApiErrorResponse(code = "PHONE_LINK_FAILED"))
+                    return@post
+                }
+
+                AuditLogger.log(
+                    eventType = "FIREBASE_PHONE_LINK_VERIFIED",
+                    severity = "INFO",
+                    outcome = "VERIFIED",
+                    detail = "User phone verified & linked via Firebase",
                     userId = userId,
                     deviceIdHash = deviceHash,
                     ipHash = ipHash

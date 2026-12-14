@@ -1,8 +1,20 @@
 package com.telefam.company.android
 
 import com.telefam.company.android.core.NativeCoreBridge
+import com.telefam.company.android.local.CachedContactEntity
+import com.telefam.company.android.network.ContactDirectoryItem
+import com.telefam.company.android.network.ContactFollowMutationPayload
+import com.telefam.company.android.network.ContactRelationshipState
+import com.telefam.company.android.network.ContactsPagePayload
 import com.telefam.company.android.network.CountryCatalog
+import com.telefam.company.android.network.CountryDirectoryOption
+import com.telefam.company.android.network.FirebaseAuthExchangePayload
+import com.telefam.company.android.network.FirebasePhoneLinkPayload
+import com.telefam.company.android.network.FirebasePhonePreflightPayload
+import com.telefam.company.android.network.FirebasePhonePreflightResult
 import com.telefam.company.android.security.ProfileFieldSanitizer
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -80,6 +92,80 @@ class TelefamCoreSecurityTest {
                 newName = "Google Dev",
                 newBio = "<script>alert(1)</script>"
             )
+        )
+    }
+
+    @Test
+    fun `cached contact entity maps dto roundtrip and contracts serialize cleanly`() {
+        val dto = ContactDirectoryItem(
+            id = "target_42",
+            displayName = "Collins Rono",
+            handle = "tele12524243",
+            avatarUrl = "/api/v1/media/f1?exp=1900000000&sig=abc",
+            countryIso = "KE",
+            countryName = "Kenya",
+            relationship = ContactRelationshipState.FOLLOW_BACK,
+            mutualCount = 3,
+            suggestionScore = 88,
+            updatedAtEpochMillis = 1700000000000L
+        )
+        val entity = CachedContactEntity.fromDto("owner_1", dto, cachedAtEpochMillis = 1700000100000L)
+        assertEquals("owner_1:target_42", entity.cacheKey)
+        assertEquals("FOLLOW_BACK", entity.relationship)
+        assertEquals(dto, entity.toContactDirectoryItem())
+
+        val unknownStateEntity = entity.copy(relationship = "UNEXPECTED_STATE")
+        assertEquals(ContactRelationshipState.NONE, unknownStateEntity.toContactDirectoryItem().relationship)
+
+        val json = Json { ignoreUnknownKeys = true }
+        val page = ContactsPagePayload(
+            items = listOf(dto),
+            page = 1,
+            pageSize = 25,
+            hasMore = true,
+            nextPage = 2,
+            syncedAtEpochMillis = 1700000100000L,
+            availableCountries = listOf(CountryDirectoryOption("KE", "Kenya"))
+        )
+        val decodedPage = json.decodeFromString<ContactsPagePayload>(json.encodeToString(page))
+        assertEquals(page, decodedPage)
+
+        val mutation = ContactFollowMutationPayload(
+            targetUserId = "target_42",
+            relationship = ContactRelationshipState.FRIENDS,
+            mutualCount = 4,
+            serverTimeEpochMillis = 1700000200000L
+        )
+        val decodedMutation = json.decodeFromString<ContactFollowMutationPayload>(json.encodeToString(mutation))
+        assertEquals(mutation, decodedMutation)
+    }
+
+    @Test
+    fun `firebase auth contracts serialize and deserialize cleanly`() {
+        val json = Json { ignoreUnknownKeys = true }
+
+        val preflightReq = FirebasePhonePreflightPayload("KE", "+254", "712345678")
+        assertEquals(
+            preflightReq,
+            json.decodeFromString<FirebasePhonePreflightPayload>(json.encodeToString(preflightReq))
+        )
+
+        val preflightRes = FirebasePhonePreflightResult(ok = true, formattedPhone = "+254712345678", resendCooldownSeconds = 30L)
+        assertEquals(
+            preflightRes,
+            json.decodeFromString<FirebasePhonePreflightResult>(json.encodeToString(preflightRes))
+        )
+
+        val exchangeReq = FirebaseAuthExchangePayload(firebaseIdToken = "fb-jwt-123", suggestedCountryIso = "KE")
+        assertEquals(
+            exchangeReq,
+            json.decodeFromString<FirebaseAuthExchangePayload>(json.encodeToString(exchangeReq))
+        )
+
+        val linkReq = FirebasePhoneLinkPayload(firebaseIdToken = "fb-jwt-link-456", countryIso = "US")
+        assertEquals(
+            linkReq,
+            json.decodeFromString<FirebasePhoneLinkPayload>(json.encodeToString(linkReq))
         )
     }
 }

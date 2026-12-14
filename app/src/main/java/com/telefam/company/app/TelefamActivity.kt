@@ -19,13 +19,16 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.telefam.company.android.repository.SessionBootstrapState
+import com.telefam.company.app.auth.findActivity
 import com.telefam.company.app.ui.icons.TelefamLogoBadge3D
+import com.telefam.company.app.ui.screens.TelefamContactsScreen
 import com.telefam.company.app.ui.screens.TelefamEditProfileScreen
 import com.telefam.company.app.ui.screens.TelefamHomeScreen
 import com.telefam.company.app.ui.screens.TelefamOtpVerifyScreen
@@ -46,6 +49,9 @@ data object OtpVerifyRoute
 
 @Serializable
 data object HomeRoute
+
+@Serializable
+data object ContactsRoute
 
 @Serializable
 data object EditProfileRoute
@@ -90,6 +96,8 @@ fun TelefamAppRoot(
     widthSizeClass: WindowWidthSizeClass,
     viewModel: TelefamAppViewModel
 ) {
+    val hostActivity = LocalContext.current.findActivity()
+
     when (sessionState) {
         SessionBootstrapState.Checking -> {
             val tokens = LocalTelefamTokens.current
@@ -130,10 +138,12 @@ fun TelefamAppRoot(
                         onCountrySelected = viewModel::onCountrySelected,
                         onCountrySearchChanged = viewModel::onCountrySearchChanged,
                         onPhoneNumberChanged = viewModel::onPhoneNumberChanged,
-                        onSendOtpClick = { viewModel.sendOtp(isResend = false) },
+                        onSendOtpClick = { viewModel.sendOtp(activity = hostActivity, isResend = false) },
                         onGoogleSignInStarted = { viewModel.setGoogleSignInBusy(true) },
                         onGoogleTokenReceived = viewModel::submitGoogleIdToken,
-                        onGoogleSignInFailed = viewModel::showGenericError
+                        onGoogleSignInFailed = viewModel::showGenericError,
+                        onGoogleSignInCancelled = viewModel::cancelGoogleSignIn,
+                        onGoogleSignInNoInternet = viewModel::showNoInternetError
                     )
                 }
                 composable<OtpVerifyRoute> {
@@ -141,7 +151,7 @@ fun TelefamAppRoot(
                         uiState = uiState,
                         onOtpChanged = viewModel::onOtpChanged,
                         onVerifyClick = viewModel::verifyOtp,
-                        onResendClick = { viewModel.sendOtp(isResend = true) },
+                        onResendClick = { viewModel.sendOtp(activity = hostActivity, isResend = true) },
                         onChangePhoneClick = {
                             viewModel.clearFeedback()
                             navController.popBackStack()
@@ -154,6 +164,7 @@ fun TelefamAppRoot(
         is SessionBootstrapState.Authenticated -> {
             val navController = rememberNavController()
             val pendingUploads by viewModel.pendingUploads.collectAsStateWithLifecycle()
+            val contactsState by viewModel.contactsState.collectAsStateWithLifecycle()
 
             LaunchedEffect(uiState.navigateBackFromEditEvent) {
                 if (uiState.navigateBackFromEditEvent) {
@@ -195,7 +206,29 @@ fun TelefamAppRoot(
                         onDeleteBackgroundSlot = viewModel::onDeleteBackgroundSlot,
                         onRetryUploads = viewModel::retryFailedUploads,
                         onDismissUploadError = viewModel::dismissQueuedUpload,
+                        onContactsClick = { navController.navigate(ContactsRoute) },
                         onLogoutClick = viewModel::logout
+                    )
+                }
+
+                composable<ContactsRoute> {
+                    LaunchedEffect(Unit) {
+                        viewModel.openContactsScreen()
+                    }
+                    TelefamContactsScreen(
+                        contactsState = contactsState,
+                        resolveMediaUrl = viewModel::resolveMediaUrl,
+                        onBackClick = { navController.popBackStack() },
+                        onRefresh = viewModel::refreshContacts,
+                        onLoadMore = viewModel::loadNextContactsPage,
+                        onTabSelected = viewModel::onContactsTabSelected,
+                        onComingSoonTabClick = viewModel::openContactsComingSoon,
+                        onDismissComingSoon = viewModel::dismissContactsComingSoon,
+                        onSearchChanged = viewModel::onContactsSearchChanged,
+                        onFiltersApplied = viewModel::onContactsFiltersApplied,
+                        onSortSelected = viewModel::onContactsSortSelected,
+                        onFollowToggle = viewModel::onContactFollowToggle,
+                        onDismissError = viewModel::dismissContactsError
                     )
                 }
 
@@ -228,7 +261,12 @@ fun TelefamAppRoot(
                         onCountrySelected = viewModel::onCountrySelected,
                         onCountrySearchChanged = viewModel::onCountrySearchChanged,
                         onPhoneNumberChanged = viewModel::onPhoneNumberChanged,
-                        onSendOtpClick = viewModel::sendPhoneLinkOtp,
+                        onSendOtpClick = {
+                            viewModel.sendPhoneLinkOtp(
+                                activity = hostActivity,
+                                isResend = !uiState.linkPhoneOtpSentFormatted.isNullOrBlank()
+                            )
+                        },
                         onOtpChanged = viewModel::onOtpChanged,
                         onVerifyClick = viewModel::verifyPhoneLinkOtp,
                         onChangePhoneClick = viewModel::resetPhoneLinkEntry
@@ -257,7 +295,12 @@ fun TelefamAppRoot(
                     onCountrySelected = viewModel::onCountrySelected,
                     onCountrySearchChanged = viewModel::onCountrySearchChanged,
                     onPhoneNumberChanged = viewModel::onPhoneNumberChanged,
-                    onSendOtpClick = viewModel::sendPhoneLinkOtp,
+                    onSendOtpClick = {
+                        viewModel.sendPhoneLinkOtp(
+                            activity = hostActivity,
+                            isResend = !uiState.linkPhoneOtpSentFormatted.isNullOrBlank()
+                        )
+                    },
                     onOtpChanged = viewModel::onOtpChanged,
                     onVerifyClick = viewModel::verifyPhoneLinkOtp,
                     onChangePhoneClick = viewModel::resetPhoneLinkEntry

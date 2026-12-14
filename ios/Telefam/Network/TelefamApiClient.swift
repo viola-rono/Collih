@@ -112,6 +112,21 @@ private struct RefreshTokenRequestPayload: Codable {
     let refreshToken: String
 }
 
+struct FirebasePhonePreflightResponsePayload: Codable {
+    let formattedPhone: String
+    let resendCooldownSeconds: Int
+}
+
+private struct FirebaseAuthExchangeRequestPayload: Codable {
+    let firebaseIdToken: String
+    let suggestedCountryIso: String?
+}
+
+private struct FirebasePhoneLinkRequestPayload: Codable {
+    let firebaseIdToken: String
+    let countryIso: String?
+}
+
 private struct ApiErrorPayload: Codable {
     let retryAfterSeconds: Int?
 }
@@ -184,6 +199,21 @@ final class TelefamApiClient {
             return URL(string: baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + pathOrUrl)
         }
         return URL(string: pathOrUrl)
+    }
+
+    func preflightFirebasePhoneOtp(countryIso: String, dialCode: String, phoneNumber: String) async throws -> FirebasePhonePreflightResponsePayload {
+        let body = try JSONEncoder().encode(SendOtpRequestPayload(countryIso: countryIso, dialCode: dialCode, phoneNumber: phoneNumber))
+        let data = try await sendSignedRequest(method: "POST", path: "/api/v1/auth/firebase/otp/preflight", body: body, authenticated: false)
+        return try JSONDecoder().decode(FirebasePhonePreflightResponsePayload.self, from: data)
+    }
+
+    func authenticateWithFirebase(idToken: String, suggestedCountryIso: String?) async throws -> TelefamCachedSession {
+        let body = try JSONEncoder().encode(
+            FirebaseAuthExchangeRequestPayload(firebaseIdToken: idToken, suggestedCountryIso: suggestedCountryIso)
+        )
+        let data = try await sendSignedRequest(method: "POST", path: "/api/v1/auth/firebase", body: body, authenticated: false)
+        let payload = try JSONDecoder().decode(AuthSessionResponsePayload.self, from: data)
+        return try await persistSession(payload)
     }
 
     func sendOtp(countryIso: String, dialCode: String, phoneNumber: String) async throws -> SendOtpResponsePayload {
@@ -277,6 +307,16 @@ final class TelefamApiClient {
         return updated
     }
 
+    func linkPhoneViaFirebase(idToken: String, countryIso: String?) async throws -> ApiUserProfilePayload {
+        let body = try JSONEncoder().encode(
+            FirebasePhoneLinkRequestPayload(firebaseIdToken: idToken, countryIso: countryIso)
+        )
+        let data = try await sendSignedRequest(method: "POST", path: "/api/v1/auth/firebase/link-phone", body: body, authenticated: true)
+        let updated = try JSONDecoder().decode(ApiUserProfilePayload.self, from: data)
+        mergeProfileIntoSession(updated, needsServerSync: false)
+        return updated
+    }
+
     func sendPhoneLinkOtp(countryIso: String, dialCode: String, phoneNumber: String) async throws -> SendOtpResponsePayload {
         let body = try JSONEncoder().encode(SendOtpRequestPayload(countryIso: countryIso, dialCode: dialCode, phoneNumber: phoneNumber))
         let data = try await sendSignedRequest(method: "POST", path: "/api/v1/auth/phone/link/send", body: body, authenticated: true)
@@ -291,6 +331,58 @@ final class TelefamApiClient {
         let updated = try JSONDecoder().decode(ApiUserProfilePayload.self, from: data)
         mergeProfileIntoSession(updated, needsServerSync: false)
         return updated
+    }
+
+    func fetchContacts(
+        tab: TelefamContactTabFilter = .all,
+        query: String = "",
+        countryIso: String? = nil,
+        relationship: TelefamContactRelationshipState? = nil,
+        sort: TelefamContactSortOption = .defaultOrder,
+        page: Int = 0,
+        pageSize: Int = 25
+    ) async throws -> TelefamContactsPageResponse {
+        var queryItems = [
+            "tab=\(tab.rawValue)",
+            "sort=\(sort.rawValue)",
+            "page=\(max(0, page))",
+            "pageSize=\(min(50, max(1, pageSize)))"
+        ]
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           let encodedQ = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            queryItems.append("q=\(encodedQ)")
+        }
+        if let countryIso, !countryIso.isEmpty,
+           let encodedCountry = countryIso.uppercased().addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            queryItems.append("country=\(encodedCountry)")
+        }
+        if let relationship {
+            queryItems.append("relationship=\(relationship.rawValue)")
+        }
+        let path = "/api/v1/contacts?\(queryItems.joined(separator: "&"))"
+        let data = try await sendSignedRequest(method: "GET", path: path, authenticated: true)
+        return try JSONDecoder().decode(TelefamContactsPageResponse.self, from: data)
+    }
+
+    func followUser(targetUserId: String) async throws -> TelefamFollowMutationResponse {
+        let data = try await sendSignedRequest(
+            method: "POST",
+            path: "/api/v1/contacts/\(targetUserId)/follow",
+            body: Data(),
+            authenticated: true
+        )
+        return try JSONDecoder().decode(TelefamFollowMutationResponse.self, from: data)
+    }
+
+    func unfollowUser(targetUserId: String) async throws -> TelefamFollowMutationResponse {
+        let data = try await sendSignedRequest(
+            method: "DELETE",
+            path: "/api/v1/contacts/\(targetUserId)/follow",
+            body: Data(),
+            authenticated: true
+        )
+        return try JSONDecoder().decode(TelefamFollowMutationResponse.self, from: data)
     }
 
     func logout() async {

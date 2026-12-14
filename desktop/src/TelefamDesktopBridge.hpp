@@ -7,7 +7,9 @@
 #include <QSslCertificate>
 #include <QString>
 #include <QStringList>
+#include <QTcpServer>
 #include <QTimer>
+#include <QVariantList>
 #include <functional>
 
 class TelefamDesktopBridge : public QObject {
@@ -35,6 +37,20 @@ class TelefamDesktopBridge : public QObject {
     Q_PROPERTY(bool uploadFailed READ uploadFailed NOTIFY uploadStateChanged)
     Q_PROPERTY(int pendingSyncCount READ pendingSyncCount NOTIFY uploadStateChanged)
 
+    // Contacts Discovery properties
+    Q_PROPERTY(QVariantList contactsList READ contactsList NOTIFY contactsChanged)
+    Q_PROPERTY(QVariantList contactsCountries READ contactsCountries NOTIFY contactsChanged)
+    Q_PROPERTY(bool contactsLoading READ contactsLoading NOTIFY contactsChanged)
+    Q_PROPERTY(bool contactsLoadingMore READ contactsLoadingMore NOTIFY contactsChanged)
+    Q_PROPERTY(bool contactsHasMore READ contactsHasMore NOTIFY contactsChanged)
+    Q_PROPERTY(bool contactsOffline READ contactsOffline NOTIFY contactsChanged)
+    Q_PROPERTY(QString contactsError READ contactsError NOTIFY contactsChanged)
+    Q_PROPERTY(QString contactsTab READ contactsTab NOTIFY contactsChanged)
+    Q_PROPERTY(QString contactsSearch READ contactsSearch NOTIFY contactsChanged)
+    Q_PROPERTY(QString contactsCountryFilter READ contactsCountryFilter NOTIFY contactsChanged)
+    Q_PROPERTY(QString contactsRelationshipFilter READ contactsRelationshipFilter NOTIFY contactsChanged)
+    Q_PROPERTY(QString contactsSort READ contactsSort NOTIFY contactsChanged)
+
 public:
     explicit TelefamDesktopBridge(QObject* parent = nullptr);
 
@@ -60,9 +76,24 @@ public:
     bool uploadFailed() const { return upload_failed_; }
     int pendingSyncCount() const { return pending_sync_count_; }
 
+    QVariantList contactsList() const { return contacts_list_; }
+    QVariantList contactsCountries() const { return contacts_countries_; }
+    bool contactsLoading() const { return contacts_loading_; }
+    bool contactsLoadingMore() const { return contacts_loading_more_; }
+    bool contactsHasMore() const { return contacts_has_more_; }
+    bool contactsOffline() const { return contacts_offline_; }
+    QString contactsError() const { return contacts_error_; }
+    QString contactsTab() const { return contacts_tab_; }
+    QString contactsSearch() const { return contacts_search_; }
+    QString contactsCountryFilter() const { return contacts_country_filter_; }
+    QString contactsRelationshipFilter() const { return contacts_relationship_filter_; }
+    QString contactsSort() const { return contacts_sort_; }
+
     Q_INVOKABLE void updatePhone(const QString& isoCountry, const QString& dialCode, const QString& rawNumber);
     Q_INVOKABLE void requestOtp(const QString& isoCountry, const QString& dialCode, const QString& rawNumber);
     Q_INVOKABLE void verifyOtp(const QString& isoCountry, const QString& dialCode, const QString& rawNumber, const QString& code);
+    Q_INVOKABLE void startGoogleSignIn(const QString& isoCountry = QString());
+    Q_INVOKABLE void signInWithGoogleIdToken(const QString& googleIdToken, const QString& isoCountry = QString());
     Q_INVOKABLE void fetchProfile();
     Q_INVOKABLE void saveProfileEdit(
         const QString& displayName,
@@ -86,6 +117,14 @@ public:
     Q_INVOKABLE void verifyPhoneLinkOtp(const QString& isoCountry, const QString& dialCode, const QString& rawNumber, const QString& code);
     Q_INVOKABLE void retryPendingSync();
     Q_INVOKABLE bool isValidAge13Plus(const QString& dobIso) const;
+    Q_INVOKABLE void loadContacts(bool forceRefresh = false);
+    Q_INVOKABLE void loadMoreContacts();
+    Q_INVOKABLE void setContactsTab(const QString& tab);
+    Q_INVOKABLE void setContactsSearch(const QString& query);
+    Q_INVOKABLE void applyContactsFilter(const QString& countryIso, const QString& relationship);
+    Q_INVOKABLE void setContactsSort(const QString& sort);
+    Q_INVOKABLE void toggleContactFollow(const QString& targetUserId);
+    Q_INVOKABLE void dismissContactsError();
     Q_INVOKABLE void logout();
 
 signals:
@@ -99,6 +138,7 @@ signals:
     void profileSaved();
     void phoneLinkOtpRequested();
     void phoneLinkVerified();
+    void contactsChanged();
 
 private:
     QString computeSignature(const QString& method, const QString& path, qint64 ts, const QString& nonce, const QByteArray& body) const;
@@ -112,14 +152,29 @@ private:
     void startCountdown(int seconds);
     void enqueueOfflineSync(const QString& kind, const QString& filePath, int slotIndex, const QByteArray& jsonPayload);
     void flushOfflineQueue();
+    void fetchContactsPage(int page, bool forceRefresh);
+    void applyOfflineContactsCache();
+    void updateCachedContactRelationship(const QString& targetUserId, const QString& relationship, int mutualCount = -1);
+    void flushPendingFollowQueue(const std::function<void()>& onDone = nullptr);
+
+    QString firebaseWebApiKey() const;
+    void exchangeFirebaseIdToken(const QString& firebaseIdToken, const QString& suggestedCountryIso);
+    void sendFirebaseVerificationCode(const QString& e164Phone, const std::function<void(bool ok, const QString& sessionInfo, const QString& errMsg)>& onDone);
+    void completeGoogleOAuthCode(const QString& authCode, const QString& redirectUri, const QString& codeVerifier, const QString& clientId, const QString& isoCountry);
 
     QNetworkAccessManager nam_;
+    QTcpServer* oauth_server_ = nullptr;
     QTimer countdown_timer_;
     QTimer sync_retry_timer_;
+    QTimer contacts_hourly_timer_;
+    QTimer contacts_search_debounce_;
     QString device_id_;
     QString device_hmac_key_;
     QString access_token_;
     QString refresh_token_;
+    QString firebase_id_token_;
+    QString firebase_verification_session_;
+    QString firebase_challenge_session_;
     QString formatted_phone_;
     bool phone_valid_ = false;
     bool authenticated_ = false;
@@ -141,6 +196,22 @@ private:
     int upload_progress_ = 0;
     bool upload_failed_ = false;
     int pending_sync_count_ = 0;
+
+    QVariantList contacts_list_;
+    QVariantList contacts_countries_;
+    bool contacts_loading_ = false;
+    bool contacts_loading_more_ = false;
+    bool contacts_has_more_ = false;
+    int contacts_next_page_ = 0;
+    bool contacts_offline_ = false;
+    QString contacts_error_;
+    QString contacts_tab_ = "ALL";
+    QString contacts_search_;
+    QString contacts_country_filter_;
+    QString contacts_relationship_filter_;
+    QString contacts_sort_ = "DEFAULT";
+    bool contacts_loaded_once_ = false;
+    QSet<QString> contacts_mutating_ids_;
 };
 
 #endif // TELEFAM_DESKTOP_BRIDGE_HPP

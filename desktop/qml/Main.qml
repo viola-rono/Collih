@@ -166,6 +166,36 @@ ApplicationWindow {
                         }
                         onClicked: telefamBridge.requestOtp(root.selectedIso, root.selectedDial, phoneField.text)
                     }
+
+                    Text {
+                        text: "OR"
+                        font.family: "Inter"
+                        font.pixelSize: 12
+                        font.bold: true
+                        color: inkSubtle
+                        Layout.alignment: Qt.AlignHCenter
+                    }
+
+                    Button {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 46
+                        text: "Continue with Google"
+                        background: Rectangle {
+                            radius: 23
+                            color: "transparent"
+                            border.color: crimson
+                            border.width: 1
+                        }
+                        contentItem: Text {
+                            text: parent.text
+                            color: inkPrimary
+                            font.family: "Inter"
+                            font.bold: true
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        onClicked: telefamBridge.startGoogleSignIn(root.selectedIso)
+                    }
                 }
 
                 // OTP Verification Section
@@ -211,6 +241,16 @@ ApplicationWindow {
                             verticalAlignment: Text.AlignVCenter
                         }
                         onClicked: telefamBridge.verifyOtp(root.selectedIso, root.selectedDial, phoneField.text, otpField.text)
+                    }
+
+                    Button {
+                        Layout.alignment: Qt.AlignHCenter
+                        flat: true
+                        enabled: telefamBridge.resendSeconds === 0
+                        text: telefamBridge.resendSeconds > 0
+                            ? ("Resend (" + telefamBridge.resendSeconds + "s)")
+                            : "Resend"
+                        onClicked: telefamBridge.requestOtp(root.selectedIso, root.selectedDial, phoneField.text)
                     }
 
                     Button {
@@ -341,7 +381,13 @@ ApplicationWindow {
                         Item { Layout.fillWidth: true }
                         Button { text: "Search"; onClicked: root.comingSoonLabel = "Search" }
                         Button { text: "Notifications"; onClicked: root.comingSoonLabel = "Notifications" }
-                        Button { text: "Contacts"; onClicked: root.comingSoonLabel = "Contacts" }
+                        Button {
+                            text: "Contacts"
+                            onClicked: {
+                                root.activeNavTab = "Contacts"
+                                telefamBridge.loadContacts(false)
+                            }
+                        }
                     }
                 }
 
@@ -379,6 +425,20 @@ ApplicationWindow {
                 inkSubtle: root.inkSubtle
                 borderStroke: root.borderStroke
                 onOpenSettingsRequested: root.comingSoonLabel = "Settings"
+            }
+
+            ContactsView {
+                anchors.fill: parent
+                visible: root.activeNavTab === "Contacts"
+                crimson: root.crimson
+                bgCanvas: root.bgCanvas
+                cardSurface: root.cardSurface
+                chipSurface: root.chipSurface
+                inkPrimary: root.inkPrimary
+                inkSubtle: root.inkSubtle
+                borderStroke: root.borderStroke
+                onBackRequested: root.activeNavTab = "Home"
+                onOpenComingSoonRequested: (title) => root.comingSoonLabel = title
             }
         }
 

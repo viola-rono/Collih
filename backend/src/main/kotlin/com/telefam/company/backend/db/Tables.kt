@@ -5,6 +5,7 @@ import org.jetbrains.exposed.sql.javatime.timestamp
 
 object UsersTable : Table("telefam_users") {
     val id = uuid("id")
+    val firebaseUid = varchar("firebase_uid", 128).nullable().uniqueIndex()
     val phoneE164 = varchar("phone_e164", 20).nullable().uniqueIndex()
     val googleSub = varchar("google_sub", 128).nullable().uniqueIndex()
     val email = varchar("email", 254).nullable()

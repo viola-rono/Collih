@@ -65,8 +65,30 @@ final class TelefamAuthViewModel: NSObject, ObservableObject, ASWebAuthenticatio
     @Published var challengeOtpCode = ""
     @Published var challengeCountry = TelefamCountryEntry.byIso(Locale.current.region?.identifier)
 
+    // Contacts discovery state
+    @Published var contactsItems: [TelefamContactDirectoryItem] = []
+    @Published var contactsInitialLoading = false
+    @Published var contactsLoadingMore = false
+    @Published var contactsHasMore = false
+    @Published var contactsNextPage: Int? = nil
+    @Published var contactsTab: TelefamContactTabFilter = .all
+    @Published var contactsSearchQuery = ""
+    @Published var contactsCountryFilter: String? = nil
+    @Published var contactsRelationshipFilter: TelefamContactRelationshipState? = nil
+    @Published var contactsSort: TelefamContactSortOption = .defaultOrder
+    @Published var contactsAvailableCountries: [TelefamCountryDirectoryOption] = []
+    @Published var contactsOfflineUnreachable = false
+    @Published var contactsErrorBanner: String? = nil
+    @Published var contactsMutatingIds: Set<String> = []
+    private var contactsLoadedOnce = false
+
+    private let firebaseAuth = FirebaseAuthCoordinator()
+    private var firebaseVerificationId: String?
+    private var challengeFirebaseVerificationId: String?
     private var countdownTask: Task<Void, Never>?
     private var challengeCountdownTask: Task<Void, Never>?
+    private var contactsLoadTask: Task<Void, Never>?
+    private var contactsSearchTask: Task<Void, Never>?
     private var webAuthSession: ASWebAuthenticationSession?
 
     override init() {
@@ -103,19 +125,27 @@ final class TelefamAuthViewModel: NSObject, ObservableObject, ASWebAuthenticatio
             isTampered = true
             return
         }
-        guard securityManager.loadSession() != nil else { return }
+        guard let cached = securityManager.loadSession() else { return }
         await flushPendingQueue()
+        await flushPendingFollowActions(ownerUserId: cached.userId)
         do {
             let overview = try await apiClient.fetchHomeOverview()
             refreshLocalSessionState()
             if overview.user.requiresPhoneVerification == true {
                 refreshLocalSessionState()
             }
+            if let contactsCache = securityManager.loadContactsCache(for: cached.userId) {
+                let ageMs = Int64(Date().timeIntervalSince1970 * 1000) - contactsCache.lastSyncedEpochMillis
+                if ageMs >= 3_600_000 {
+                    await fetchContactsPage0(forceRefresh: true)
+                }
+            }
             isOfflineCached = false
         } catch TelefamNetworkError.unauthorized {
             securityManager.clearSession()
             session = nil
             pendingUploads = []
+            resetContactsState()
             isAuthenticated = false
         } catch TelefamNetworkError.deviceBlocked {
             isTampered = true
@@ -131,19 +161,26 @@ final class TelefamAuthViewModel: NSObject, ObservableObject, ASWebAuthenticatio
         Task {
             defer { isBusy = false }
             do {
-                let res = try await apiClient.sendOtp(
+                let preflight = try await apiClient.preflightFirebasePhoneOtp(
                     countryIso: selectedIso,
                     dialCode: selectedDialCode,
                     phoneNumber: phoneInput
                 )
-                formattedPhone = res.formattedPhone
+                let verificationId = try await firebaseAuth.startPhoneVerification(e164Phone: preflight.formattedPhone)
+                firebaseVerificationId = verificationId
+                formattedPhone = preflight.formattedPhone
                 if isResend { otpCode = "" }
                 showingOtp = true
-                startCountdown(seconds: res.resendCooldownSeconds)
+                startCountdown(seconds: preflight.resendCooldownSeconds)
             } catch let netErr as TelefamNetworkError {
                 if case .deviceBlocked = netErr { isTampered = true }
                 if case .rateLimited(let sec) = netErr { startCountdown(seconds: sec) }
                 errorBanner = netErr.userMessage
+            } catch FirebaseClientAuthError.noInternet {
+                errorBanner = "No internet, try again"
+            } catch FirebaseClientAuthError.rateLimited {
+                startCountdown(seconds: 60)
+                errorBanner = "Error has occurred, try again"
             } catch {
                 errorBanner = "Error has occurred, try again"
             }
@@ -151,19 +188,22 @@ final class TelefamAuthViewModel: NSObject, ObservableObject, ASWebAuthenticatio
     }
 
     func verifyOtp() {
-        guard !isBusy, otpCode.count == 6 else { return }
+        guard !isBusy, otpCode.count == 6, let verificationId = firebaseVerificationId else { return }
         errorBanner = nil
         isBusy = true
         Task {
             defer { isBusy = false }
             do {
-                let saved = try await apiClient.verifyOtp(
-                    countryIso: selectedIso,
-                    dialCode: selectedDialCode,
-                    phoneNumber: phoneInput,
-                    code: otpCode
+                let firebaseIdToken = try await firebaseAuth.signInWithPhoneCode(
+                    verificationId: verificationId,
+                    smsCode: otpCode
+                )
+                let saved = try await apiClient.authenticateWithFirebase(
+                    idToken: firebaseIdToken,
+                    suggestedCountryIso: selectedIso
                 )
                 countdownTask?.cancel()
+                firebaseVerificationId = nil
                 otpCode = ""
                 session = saved
                 challengeCountry = TelefamCountryEntry.byIso(saved.countryIso)
@@ -172,6 +212,8 @@ final class TelefamAuthViewModel: NSObject, ObservableObject, ASWebAuthenticatio
             } catch let netErr as TelefamNetworkError {
                 if case .deviceBlocked = netErr { isTampered = true }
                 errorBanner = netErr.userMessage
+            } catch FirebaseClientAuthError.noInternet {
+                errorBanner = "No internet, try again"
             } catch {
                 errorBanner = "Error has occurred, try again"
             }
@@ -208,9 +250,12 @@ final class TelefamAuthViewModel: NSObject, ObservableObject, ASWebAuthenticatio
                     return
                 }
                 do {
-                    let saved = try await self.apiClient.verifyGoogleSignIn(
-                        idToken: token,
-                        nonce: nonce,
+                    let firebaseIdToken = try await self.firebaseAuth.signInWithGoogle(
+                        googleIdToken: token,
+                        accessToken: nil
+                    )
+                    let saved = try await self.apiClient.authenticateWithFirebase(
+                        idToken: firebaseIdToken,
                         suggestedCountryIso: detectedIso
                     )
                     self.session = saved
@@ -220,6 +265,8 @@ final class TelefamAuthViewModel: NSObject, ObservableObject, ASWebAuthenticatio
                 } catch let netErr as TelefamNetworkError {
                     if case .deviceBlocked = netErr { self.isTampered = true }
                     self.errorBanner = netErr.userMessage
+                } catch FirebaseClientAuthError.noInternet {
+                    self.errorBanner = "No internet, try again"
                 } catch {
                     self.errorBanner = "Error has occurred, try again"
                 }
@@ -452,16 +499,23 @@ final class TelefamAuthViewModel: NSObject, ObservableObject, ASWebAuthenticatio
         Task {
             defer { challengeBusy = false }
             do {
-                let res = try await apiClient.sendPhoneLinkOtp(
+                let preflight = try await apiClient.preflightFirebasePhoneOtp(
                     countryIso: challengeCountry.iso,
                     dialCode: challengeCountry.dialCode,
                     phoneNumber: challengePhoneNumber
                 )
-                challengeOtpSentPhone = res.formattedPhone
+                let verificationId = try await firebaseAuth.startPhoneVerification(e164Phone: preflight.formattedPhone)
+                challengeFirebaseVerificationId = verificationId
+                challengeOtpSentPhone = preflight.formattedPhone
                 challengeOtpCode = ""
-                startChallengeCountdown(seconds: res.resendCooldownSeconds)
+                startChallengeCountdown(seconds: preflight.resendCooldownSeconds)
             } catch let netErr as TelefamNetworkError {
                 challengeError = netErr.userMessage
+            } catch FirebaseClientAuthError.noInternet {
+                challengeError = "No internet, try again"
+            } catch FirebaseClientAuthError.rateLimited {
+                startChallengeCountdown(seconds: 60)
+                challengeError = "Error has occurred, try again"
             } catch {
                 challengeError = "Error has occurred, try again"
             }
@@ -469,19 +523,22 @@ final class TelefamAuthViewModel: NSObject, ObservableObject, ASWebAuthenticatio
     }
 
     func verifyPhoneChallengeOtp(onVerified: @escaping () -> Void) {
-        guard !challengeBusy, challengeOtpCode.count == 6 else { return }
+        guard !challengeBusy, challengeOtpCode.count == 6, let verificationId = challengeFirebaseVerificationId else { return }
         challengeError = nil
         challengeBusy = true
         Task {
             defer { challengeBusy = false }
             do {
-                _ = try await apiClient.verifyPhoneLinkOtp(
-                    countryIso: challengeCountry.iso,
-                    dialCode: challengeCountry.dialCode,
-                    phoneNumber: challengePhoneNumber,
-                    code: challengeOtpCode
+                let firebaseIdToken = try await firebaseAuth.linkPhoneCodeToCurrentUser(
+                    verificationId: verificationId,
+                    smsCode: challengeOtpCode
+                )
+                _ = try await apiClient.linkPhoneViaFirebase(
+                    idToken: firebaseIdToken,
+                    countryIso: challengeCountry.iso
                 )
                 challengeCountdownTask?.cancel()
+                challengeFirebaseVerificationId = nil
                 challengeOtpSentPhone = nil
                 challengePhoneNumber = ""
                 challengeOtpCode = ""
@@ -497,17 +554,383 @@ final class TelefamAuthViewModel: NSObject, ObservableObject, ASWebAuthenticatio
                 onVerified()
             } catch let netErr as TelefamNetworkError {
                 challengeError = netErr.userMessage
+            } catch FirebaseClientAuthError.noInternet {
+                challengeError = "No internet, try again"
             } catch {
                 challengeError = "Error has occurred, try again"
             }
         }
     }
 
+    func openContactsScreen() {
+        contactsLoadTask?.cancel()
+        contactsLoadTask = Task {
+            await fetchContactsPage0(forceRefresh: false)
+        }
+    }
+
+    func refreshContacts() {
+        contactsLoadTask?.cancel()
+        contactsLoadTask = Task {
+            await fetchContactsPage0(forceRefresh: true)
+        }
+    }
+
+    func refreshContactsAsync() async {
+        await fetchContactsPage0(forceRefresh: true)
+    }
+
+    func selectContactsTab(_ tab: TelefamContactTabFilter) {
+        guard contactsTab != tab || !contactsLoadedOnce else { return }
+        contactsTab = tab
+        contactsErrorBanner = nil
+        openContactsScreen()
+    }
+
+    func onContactsSearchChanged(_ query: String) {
+        let clamped = String(query.prefix(64))
+        guard contactsSearchQuery != clamped else { return }
+        contactsSearchQuery = clamped
+        contactsErrorBanner = nil
+        contactsSearchTask?.cancel()
+        contactsSearchTask = Task {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            await fetchContactsPage0(forceRefresh: false)
+        }
+    }
+
+    func applyContactsFilter(countryIso: String?, relationship: TelefamContactRelationshipState?) {
+        contactsCountryFilter = countryIso
+        contactsRelationshipFilter = relationship
+        contactsErrorBanner = nil
+        openContactsScreen()
+    }
+
+    func selectContactsSort(_ sort: TelefamContactSortOption) {
+        guard contactsSort != sort else { return }
+        contactsSort = sort
+        contactsErrorBanner = nil
+        openContactsScreen()
+    }
+
+    func loadNextContactsPage() {
+        guard contactsHasMore, !contactsLoadingMore, let page = contactsNextPage else { return }
+        contactsLoadingMore = true
+        Task {
+            defer { contactsLoadingMore = false }
+            do {
+                let res = try await apiClient.fetchContacts(
+                    tab: contactsTab,
+                    query: contactsSearchQuery,
+                    countryIso: contactsCountryFilter,
+                    relationship: contactsRelationshipFilter,
+                    sort: contactsSort,
+                    page: page,
+                    pageSize: 25
+                )
+                let seen = Set(contactsItems.map(\.id))
+                contactsItems.append(contentsOf: res.items.filter { !seen.contains($0.id) })
+                contactsHasMore = res.hasMore
+                contactsNextPage = res.nextPage
+                if !res.availableCountries.isEmpty {
+                    contactsAvailableCountries = res.availableCountries
+                }
+                contactsOfflineUnreachable = false
+            } catch TelefamNetworkError.noInternet {
+                contactsOfflineUnreachable = true
+                contactsHasMore = false
+            } catch TelefamNetworkError.unauthorized {
+                securityManager.clearSession()
+                session = nil
+                resetContactsState()
+                isAuthenticated = false
+            } catch TelefamNetworkError.deviceBlocked {
+                isTampered = true
+            } catch {
+                contactsErrorBanner = "Error has occurred, try again"
+            }
+        }
+    }
+
+    func toggleContactFollow(targetUserId: String) {
+        guard let ownerId = session?.userId,
+              !contactsMutatingIds.contains(targetUserId),
+              let idx = contactsItems.firstIndex(where: { $0.id == targetUserId }) else { return }
+
+        let previousRel = contactsItems[idx].relationship
+        let actionType: String
+        let optimisticRel: TelefamContactRelationshipState
+        switch previousRel {
+        case .none:
+            actionType = "FOLLOW"
+            optimisticRel = .following
+        case .followBack:
+            actionType = "FOLLOW"
+            optimisticRel = .friends
+        case .following:
+            actionType = "UNFOLLOW"
+            optimisticRel = .none
+        case .friends:
+            actionType = "UNFOLLOW"
+            optimisticRel = .followBack
+        }
+
+        contactsItems[idx].relationship = optimisticRel
+        contactsMutatingIds.insert(targetUserId)
+        contactsErrorBanner = nil
+
+        var pending = securityManager.loadPendingFollowActions()
+        let existingIdx = pending.firstIndex { $0.targetUserId == targetUserId }
+        let rollbackBaseline = existingIdx != nil ? pending[existingIdx!].previousRelationship : previousRel
+        let createdAt = existingIdx != nil ? pending[existingIdx!].createdAtEpochMillis : Int64(Date().timeIntervalSince1970 * 1000)
+        pending.removeAll { $0.targetUserId == targetUserId }
+        pending.append(
+            TelefamPendingFollowAction(
+                targetUserId: targetUserId,
+                actionType: actionType,
+                previousRelationship: rollbackBaseline,
+                optimisticRelationship: optimisticRel,
+                createdAtEpochMillis: createdAt
+            )
+        )
+        securityManager.savePendingFollowActions(pending)
+        updateCachedContactRelationship(ownerUserId: ownerId, targetUserId: targetUserId, relationship: optimisticRel, mutualCount: nil)
+
+        Task {
+            defer { contactsMutatingIds.remove(targetUserId) }
+            if !apiClient.hasConnectivity() {
+                contactsOfflineUnreachable = true
+                return
+            }
+            await flushPendingFollowActions(ownerUserId: ownerId)
+        }
+    }
+
+    private func fetchContactsPage0(forceRefresh: Bool) async {
+        guard let ownerId = session?.userId else { return }
+        if !contactsLoadedOnce || contactsItems.isEmpty {
+            contactsInitialLoading = true
+        }
+        defer {
+            contactsInitialLoading = false
+            contactsLoadedOnce = true
+        }
+
+        let isDefaultUnfiltered = contactsTab == .all &&
+            contactsSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            contactsCountryFilter == nil &&
+            contactsRelationshipFilter == nil &&
+            contactsSort == .defaultOrder
+
+        let cached = securityManager.loadContactsCache(for: ownerId)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if !forceRefresh, isDefaultUnfiltered, let cached, (nowMs - cached.lastSyncedEpochMillis) < 3_600_000 {
+            if apiClient.hasConnectivity() {
+                await flushPendingFollowActions(ownerUserId: ownerId)
+            }
+            let latestCache = securityManager.loadContactsCache(for: ownerId) ?? cached
+            contactsItems = latestCache.items
+            contactsAvailableCountries = latestCache.availableCountries
+            contactsHasMore = false
+            contactsNextPage = nil
+            contactsOfflineUnreachable = false
+            return
+        }
+
+        if !apiClient.hasConnectivity() {
+            applyOfflineContactsCache(cached)
+            return
+        }
+
+        await flushPendingFollowActions(ownerUserId: ownerId)
+
+        do {
+            let page = try await apiClient.fetchContacts(
+                tab: contactsTab,
+                query: contactsSearchQuery,
+                countryIso: contactsCountryFilter,
+                relationship: contactsRelationshipFilter,
+                sort: contactsSort,
+                page: 0,
+                pageSize: 25
+            )
+            let pendingByTarget = Dictionary(
+                uniqueKeysWithValues: securityManager.loadPendingFollowActions().map { ($0.targetUserId, $0) }
+            )
+            let mergedItems: [TelefamContactDirectoryItem] = page.items.map { item in
+                var copy = item
+                if let pending = pendingByTarget[item.id] {
+                    copy.relationship = pending.optimisticRelationship
+                }
+                return copy
+            }
+            contactsItems = mergedItems
+            contactsHasMore = page.hasMore
+            contactsNextPage = page.nextPage
+            contactsAvailableCountries = page.availableCountries
+            contactsOfflineUnreachable = false
+            contactsErrorBanner = nil
+
+            if isDefaultUnfiltered {
+                securityManager.saveContactsCache(
+                    TelefamContactsCachePayload(
+                        ownerUserId: ownerId,
+                        items: mergedItems,
+                        availableCountries: page.availableCountries,
+                        lastSyncedEpochMillis: page.syncedAtEpochMillis
+                    )
+                )
+            }
+        } catch TelefamNetworkError.noInternet {
+            applyOfflineContactsCache(cached)
+        } catch TelefamNetworkError.unauthorized {
+            securityManager.clearSession()
+            session = nil
+            resetContactsState()
+            isAuthenticated = false
+        } catch TelefamNetworkError.deviceBlocked {
+            isTampered = true
+        } catch {
+            contactsErrorBanner = "Error has occurred, try again"
+        }
+    }
+
+    private func applyOfflineContactsCache(_ cached: TelefamContactsCachePayload?) {
+        let q = contactsSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "@", with: "")
+        let filtered = (cached?.items ?? []).filter { item in
+            let tabOk: Bool = switch contactsTab {
+            case .all: true
+            case .followers: item.relationship == .followBack || item.relationship == .friends
+            case .following: item.relationship == .following || item.relationship == .friends
+            }
+            let countryOk = contactsCountryFilter == nil || item.countryIso.caseInsensitiveCompare(contactsCountryFilter ?? "") == .orderedSame
+            let relOk = contactsRelationshipFilter == nil || item.relationship == contactsRelationshipFilter
+            let qOk = q.isEmpty ||
+                item.displayName.lowercased().contains(q) ||
+                item.handle.lowercased().contains(q) ||
+                item.countryIso.lowercased().contains(q) ||
+                item.countryName.lowercased().contains(q)
+            return tabOk && countryOk && relOk && qOk
+        }
+        contactsItems = filtered
+        contactsAvailableCountries = cached?.availableCountries ?? []
+        contactsHasMore = false
+        contactsNextPage = nil
+        contactsOfflineUnreachable = true
+    }
+
+    private func flushPendingFollowActions(ownerUserId: String) async {
+        var queue = securityManager.loadPendingFollowActions()
+        guard !queue.isEmpty, apiClient.hasConnectivity() else { return }
+
+        var rateLimited = false
+        for action in queue {
+            do {
+                let res = action.actionType == "FOLLOW"
+                    ? try await apiClient.followUser(targetUserId: action.targetUserId)
+                    : try await apiClient.unfollowUser(targetUserId: action.targetUserId)
+                queue.removeAll { $0.targetUserId == action.targetUserId }
+                securityManager.savePendingFollowActions(queue)
+                updateCachedContactRelationship(
+                    ownerUserId: ownerId,
+                    targetUserId: action.targetUserId,
+                    relationship: res.relationship,
+                    mutualCount: res.mutualCount
+                )
+                if let idx = contactsItems.firstIndex(where: { $0.id == action.targetUserId }) {
+                    contactsItems[idx].relationship = res.relationship
+                    contactsItems[idx].mutualCount = res.mutualCount
+                }
+                contactsOfflineUnreachable = false
+            } catch TelefamNetworkError.noInternet {
+                contactsOfflineUnreachable = true
+                break
+            } catch TelefamNetworkError.rateLimited {
+                queue.removeAll { $0.targetUserId == action.targetUserId }
+                securityManager.savePendingFollowActions(queue)
+                updateCachedContactRelationship(
+                    ownerUserId: ownerId,
+                    targetUserId: action.targetUserId,
+                    relationship: action.previousRelationship,
+                    mutualCount: nil
+                )
+                if let idx = contactsItems.firstIndex(where: { $0.id == action.targetUserId }) {
+                    contactsItems[idx].relationship = action.previousRelationship
+                }
+                rateLimited = true
+            } catch TelefamNetworkError.unauthorized {
+                securityManager.clearSession()
+                session = nil
+                resetContactsState()
+                isAuthenticated = false
+                return
+            } catch TelefamNetworkError.deviceBlocked {
+                isTampered = true
+                return
+            } catch {
+                queue.removeAll { $0.targetUserId == action.targetUserId }
+                securityManager.savePendingFollowActions(queue)
+                updateCachedContactRelationship(
+                    ownerUserId: ownerId,
+                    targetUserId: action.targetUserId,
+                    relationship: action.previousRelationship,
+                    mutualCount: nil
+                )
+                if let idx = contactsItems.firstIndex(where: { $0.id == action.targetUserId }) {
+                    contactsItems[idx].relationship = action.previousRelationship
+                }
+            }
+        }
+        if rateLimited {
+            contactsErrorBanner = "Error has occurred, try again later"
+        }
+    }
+
+    private func updateCachedContactRelationship(
+        ownerUserId: String,
+        targetUserId: String,
+        relationship: TelefamContactRelationshipState,
+        mutualCount: Int?
+    ) {
+        guard var cache = securityManager.loadContactsCache(for: ownerUserId),
+              let idx = cache.items.firstIndex(where: { $0.id == targetUserId }) else { return }
+        cache.items[idx].relationship = relationship
+        if let mutualCount {
+            cache.items[idx].mutualCount = mutualCount
+        }
+        securityManager.saveContactsCache(cache)
+    }
+
+    private func resetContactsState() {
+        contactsLoadTask?.cancel()
+        contactsSearchTask?.cancel()
+        contactsItems = []
+        contactsInitialLoading = false
+        contactsLoadingMore = false
+        contactsHasMore = false
+        contactsNextPage = nil
+        contactsTab = .all
+        contactsSearchQuery = ""
+        contactsCountryFilter = nil
+        contactsRelationshipFilter = nil
+        contactsSort = .defaultOrder
+        contactsAvailableCountries = []
+        contactsOfflineUnreachable = false
+        contactsErrorBanner = nil
+        contactsMutatingIds = []
+        contactsLoadedOnce = false
+    }
+
     func logout() {
         Task {
+            firebaseAuth.signOut()
+            firebaseVerificationId = nil
+            challengeFirebaseVerificationId = nil
             await apiClient.logout()
             session = nil
             pendingUploads = []
+            resetContactsState()
             isAuthenticated = false
             showingOtp = false
             otpCode = ""
@@ -832,6 +1255,7 @@ struct TelefamAdaptiveHomeView: View {
     @State private var comingSoonTitle: String?
     @State private var showEditProfile = false
     @State private var showPhoneLinkScreen = false
+    @State private var showContacts = false
 
     private var mandatoryChallengeRequired: Bool {
         vm.session?.authProvider == "GOOGLE" &&
@@ -840,8 +1264,9 @@ struct TelefamAdaptiveHomeView: View {
     }
 
     var body: some View {
-        ZStack {
-            TelefamPalette.homeBackground(for: scheme).ignoresSafeArea()
+        NavigationStack {
+            ZStack {
+                TelefamPalette.homeBackground(for: scheme).ignoresSafeArea()
             HStack(spacing: 0) {
                 if useSidebar {
                     VStack(spacing: 22) {
@@ -884,7 +1309,7 @@ struct TelefamAdaptiveHomeView: View {
                             Spacer()
                             Button(action: { comingSoonTitle = "Search" }) { Image(systemName: "magnifyingglass") }
                             Button(action: { comingSoonTitle = "Notifications" }) { Image(systemName: "bell") }
-                            Button(action: { comingSoonTitle = "Contacts" }) { Image(systemName: "person.2") }
+                            Button(action: { showContacts = true }) { Image(systemName: "person.2") }
                         }
                         .padding()
 
@@ -992,6 +1417,10 @@ struct TelefamAdaptiveHomeView: View {
                 onDismiss: {}
             )
             .interactiveDismissDisabled(true)
+        }
+        .navigationDestination(isPresented: $showContacts) {
+            TelefamContactsView(vm: vm)
+        }
         }
     }
 }
